@@ -3,7 +3,7 @@ use core::{any::TypeId, mem};
 use bevy_ecs::{
     change_detection::Tick,
     component::Component,
-    entity::Entity,
+    entity::{ContainsEntity, Entity},
     prelude::ReflectComponent,
     query::{Changed, Or, With},
     system::{
@@ -13,6 +13,7 @@ use bevy_ecs::{
 };
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
+use bevy_mesh::Mesh3d;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_utils::TypeIdHashMap;
@@ -318,6 +319,44 @@ impl RenderVisibleEntitiesClass {
 pub struct VisibilityExtractionSystemParam<'w, 's> {
     /// Maps entities in the main world to entities in the render world.
     pub mapper: Extract<'w, 's, SQuery<Read<RenderEntity>>>,
+    /// Presence check for any [`Mesh3d`] entity that also has a synced [`RenderEntity`].
+    ///
+    /// When empty (the common case, since standard 3D meshes are unsynchronized), 3D mesh
+    /// visibility extraction skips per-entity [`RenderEntity`] lookups and emits
+    /// [`Entity::PLACEHOLDER`] directly. When any [`Mesh3d`] is synced to the render world
+    /// (for example, custom render phases with extracted render-world marker components),
+    /// extraction falls back to [`Self::mapper`] so every synced render-world ID is preserved.
+    pub synced_mesh3d: Extract<'w, 's, SQuery<(), (With<Mesh3d>, With<RenderEntity>)>>,
+}
+
+impl VisibilityExtractionSystemParam<'_, '_> {
+    /// Populates `dst` with `(render_entity, main_entity)` pairs for visible [`Mesh3d`] entities.
+    ///
+    /// Preserves synced [`RenderEntity`] IDs whenever any [`Mesh3d`] entity in the main world
+    /// has a [`RenderEntity`]; otherwise takes a zero-lookup fast path emitting
+    /// [`Entity::PLACEHOLDER`].
+    pub fn extract_mesh3d_visible_entities(
+        &self,
+        src: &[Entity],
+        dst: &mut Vec<(Entity, MainEntity)>,
+    ) {
+        dst.clear();
+        if self.synced_mesh3d.is_empty() {
+            dst.extend(
+                src.iter()
+                    .map(|&main_entity| (Entity::PLACEHOLDER, MainEntity::from(main_entity))),
+            );
+        } else {
+            dst.reserve(src.len());
+            for &main_entity in src {
+                let render_entity = match self.mapper.get(main_entity) {
+                    Ok(render_entity) => render_entity.entity(),
+                    Err(_) => Entity::PLACEHOLDER,
+                };
+                dst.push((render_entity, MainEntity::from(main_entity)));
+            }
+        }
+    }
 }
 
 /// The query, part of [`VisibilityExtractionSystemParam`], that searches for
@@ -494,5 +533,64 @@ mod tests {
                 "expected {entity:?}/{main_entity:?} to be visible"
             );
         }
+    }
+
+    #[test]
+    fn mesh3d_visibility_extraction_preserves_synced_render_entities() {
+        use crate::MainWorld;
+        use bevy_ecs::{system::RunSystemOnce, world::World};
+
+        let mut render_world = World::new();
+        let synced_render_id = render_world.spawn_empty().id();
+        render_world.init_resource::<MainWorld>();
+        let (unsynced_a, unsynced_b) = {
+            let mut main_world = render_world.resource_mut::<MainWorld>();
+            (
+                main_world.spawn(Mesh3d::default()).id(),
+                main_world.spawn(Mesh3d::default()).id(),
+            )
+        };
+
+        // 1. All-unsynced fast path emits `Entity::PLACEHOLDER`.
+        let src = vec![unsynced_a, unsynced_b];
+        let out = render_world
+            .run_system_once(move |param: VisibilityExtractionSystemParam| {
+                assert!(param.synced_mesh3d.is_empty());
+                let mut dst = Vec::new();
+                param.extract_mesh3d_visible_entities(&src, &mut dst);
+                dst
+            })
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                (Entity::PLACEHOLDER, MainEntity::from(unsynced_a)),
+                (Entity::PLACEHOLDER, MainEntity::from(unsynced_b)),
+            ]
+        );
+
+        // 2. Adding a synced `Mesh3d` preserves its `RenderEntity` while keeping
+        //    `Entity::PLACEHOLDER` for unsynced meshes in the same list.
+        let synced_main_id = render_world
+            .resource_mut::<MainWorld>()
+            .spawn((Mesh3d::default(), RenderEntity::from(synced_render_id)))
+            .id();
+        let mixed = vec![unsynced_a, synced_main_id, unsynced_b];
+        let out_mixed = render_world
+            .run_system_once(move |param: VisibilityExtractionSystemParam| {
+                assert!(!param.synced_mesh3d.is_empty());
+                let mut dst = Vec::new();
+                param.extract_mesh3d_visible_entities(&mixed, &mut dst);
+                dst
+            })
+            .unwrap();
+        assert_eq!(
+            out_mixed,
+            vec![
+                (Entity::PLACEHOLDER, MainEntity::from(unsynced_a)),
+                (synced_render_id, MainEntity::from(synced_main_id)),
+                (Entity::PLACEHOLDER, MainEntity::from(unsynced_b)),
+            ]
+        );
     }
 }

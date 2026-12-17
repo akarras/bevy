@@ -394,4 +394,56 @@ mod tests {
         assert_eq!(3, into_mut.ticks.last_run.get());
         assert_eq!(4, into_mut.ticks.this_run.get());
     }
+
+    #[test]
+    fn table_summary_tick_change_detection_has_no_false_positives_or_negatives() {
+        use crate::{
+            entity::Entity,
+            query::Changed,
+            system::{Query, SystemState},
+        };
+
+        #[derive(Component, Default)]
+        struct Counter(u32);
+
+        let mut world = World::new();
+        let e1 = world.spawn(Counter(1)).id();
+        let e2 = world.spawn(Counter(2)).id();
+
+        let mut changed_state: SystemState<Query<Entity, Changed<Counter>>> =
+            SystemState::new(&mut world);
+
+        // Initial spawn must be detected for both entities.
+        world.increment_change_tick();
+        let first: alloc::vec::Vec<_> = changed_state.get(&world).unwrap().iter().collect();
+        assert_eq!(first.len(), 2);
+        changed_state.apply(&mut world);
+
+        // Pure read-only tick must yield zero changed entities (table summary tick skips cleanly).
+        world.increment_change_tick();
+        assert_eq!(changed_state.get(&world).unwrap().iter().count(), 0);
+        changed_state.apply(&mut world);
+
+        // `bypass_change_detection` must not trip either the cell or the table summary tick.
+        world.increment_change_tick();
+        world
+            .entity_mut(e1)
+            .get_mut::<Counter>()
+            .unwrap()
+            .bypass_change_detection()
+            .0 = 10;
+        assert_eq!(changed_state.get(&world).unwrap().iter().count(), 0);
+        changed_state.apply(&mut world);
+
+        // Real mutation through `Mut` must advance both the cell tick and the table summary tick.
+        world.increment_change_tick();
+        world.entity_mut(e2).get_mut::<Counter>().unwrap().0 = 20;
+        let mutated: alloc::vec::Vec<_> = changed_state.get(&world).unwrap().iter().collect();
+        assert_eq!(mutated, alloc::vec![e2]);
+        changed_state.apply(&mut world);
+
+        // Next tick without mutations returns empty again.
+        world.increment_change_tick();
+        assert_eq!(changed_state.get(&world).unwrap().iter().count(), 0);
+    }
 }

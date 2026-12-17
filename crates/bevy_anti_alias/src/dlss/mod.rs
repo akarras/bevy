@@ -23,7 +23,9 @@ pub use dlss_wgpu::DlssPerfQualityMode;
 use bevy_app::{App, Plugin};
 use bevy_camera::Hdr;
 use bevy_core_pipeline::{
-    prepass::{DepthPrepass, MotionVectorPrepass},
+    prepass::{
+        require_sampled_depth_prepass, DepthPrepass, DepthPrepassCopySystems, MotionVectorPrepass,
+    },
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::prelude::*;
@@ -178,6 +180,14 @@ impl Plugin for DlssPlugin {
                     extract::extract_dlss::<DlssSuperResolutionFeature>,
                     extract::extract_dlss::<DlssRayReconstructionFeature>,
                 ),
+            )
+            .add_systems(
+                Render,
+                (
+                    require_sampled_depth_prepass::<Dlss<DlssSuperResolutionFeature>>,
+                    require_sampled_depth_prepass::<Dlss<DlssRayReconstructionFeature>>,
+                )
+                    .in_set(DepthPrepassCopySystems),
             )
             .add_systems(
                 Render,

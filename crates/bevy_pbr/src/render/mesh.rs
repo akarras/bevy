@@ -13,7 +13,7 @@ use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
-    prepass::{DepthPrepassNoCopy, MotionVectorPrepass},
+    prepass::{MotionVectorPrepass, SampledDepthPrepass},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
@@ -59,7 +59,6 @@ use bevy_render::{
         no_gpu_preprocessing, GetBatchData, GetFullBatchData, NoAutomaticBatching,
     },
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
-    occlusion_culling::OcclusionCulling,
     render_asset::RenderAssets,
     render_phase::{
         BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem, PhaseItemExtraIndex, RenderCommand,
@@ -97,7 +96,7 @@ use crate::{
     *,
 };
 use bevy_core_pipeline::oit::OrderIndependentTransparencySettings;
-use bevy_core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass};
+use bevy_core_pipeline::prepass::{DeferredPrepass, NormalPrepass};
 use bevy_core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy_render::camera::{DirtySpecializations, ExtractedCamera, TemporalJitter};
 use bevy_render::prelude::Msaa;
@@ -371,9 +370,7 @@ pub fn check_views_need_specialization(
         Has<ScreenSpaceAmbientOcclusion>,
         (
             Has<NormalPrepass>,
-            Has<DepthPrepass>,
-            Has<DepthPrepassNoCopy>,
-            Has<OcclusionCulling>,
+            Has<SampledDepthPrepass>,
             Has<MotionVectorPrepass>,
             Has<DeferredPrepass>,
         ),
@@ -405,9 +402,7 @@ pub fn check_views_need_specialization(
         ssao,
         (
             normal_prepass,
-            depth_prepass,
-            depth_prepass_no_copy,
-            occlusion_culling,
+            sampled_depth_prepass,
             motion_vector_prepass,
             deferred_prepass,
         ),
@@ -428,7 +423,7 @@ pub fn check_views_need_specialization(
             view_key |= MeshPipelineKey::NORMAL_PREPASS;
         }
 
-        if depth_prepass && (!depth_prepass_no_copy || occlusion_culling) {
+        if sampled_depth_prepass {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
         }
 

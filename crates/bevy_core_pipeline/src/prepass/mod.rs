@@ -38,6 +38,7 @@ use core::ops::Range;
 
 use crate::deferred::{DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT};
 use bevy_asset::UntypedAssetId;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::prelude::*;
 use bevy_math::Mat4;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
@@ -65,11 +66,52 @@ pub const MOTION_VECTOR_PREPASS_FORMAT: TextureFormat = TextureFormat::Rg16Float
 pub struct DepthPrepass;
 
 /// Paired with [`DepthPrepass`], runs the hardware Z-prepass directly into the main view depth
-/// buffer without allocating or copying a separate sampled `prepass_depth_texture` (unless
-/// `OcclusionCulling` requires one). Cuts MSAA4 Z-prepass VRAM and bandwidth in half.
+/// buffer without allocating or copying a separate sampled `prepass_depth_texture` unless an
+/// active sampled-depth consumer requires one.
+///
+/// Cuts MSAA4 Z-prepass VRAM and bandwidth in half when only hardware Early-Z is needed.
+/// Automatically yields (restoring the sampled depth texture and [`SampledDepthPrepass`] key)
+/// whenever any sampled-depth consumer is active on the same view, including `OcclusionCulling`,
+/// [`DepthPrepassDoubleBuffer`], [`DeferredPrepass`], OIT, TAA, DLSS, SSAO, SSR, contact shadows,
+/// and Solari. Custom shaders that sample `depth_prepass_texture` directly should either omit this
+/// component or register [`require_sampled_depth_prepass`] in [`DepthPrepassCopySystems`].
 #[derive(Component, Default, Reflect, Clone, Copy)]
 #[reflect(Component, Default, Clone)]
 pub struct DepthPrepassNoCopy;
+
+/// Render-world marker component present on a 3D view if and only if the prepass will allocate
+/// and copy a sampled `ViewPrepassTextures::depth` texture for that view.
+///
+/// Maintained every frame before [`bevy_render::RenderSystems::PrepareAssets`] by
+/// [`crate::core_3d::Core3dPlugin`] and plugins registered in [`DepthPrepassCopySystems`]. All
+/// depth-texture allocation and pipeline specialization checks read this single source of truth so
+/// bind-group layouts, main-pass shaders, meshlets, and OIT resolve never diverge.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct SampledDepthPrepass;
+
+/// Scratch set populated during [`DepthPrepassCopySystems`] before syncing
+/// [`SampledDepthPrepass`] onto view entities without steady-state archetype churn.
+#[derive(Resource, Default)]
+pub struct PendingSampledDepthPrepass(pub EntityHashSet);
+
+/// Render-schedule system set running after [`bevy_render::RenderSystems::ExtractCommands`] and
+/// before [`bevy_render::RenderSystems::PrepareAssets`] where plugins whose passes or shaders
+/// sample `ViewPrepassTextures::depth` request [`SampledDepthPrepass`].
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub struct DepthPrepassCopySystems;
+
+/// Generic render-world system for plugins whose camera component `C` requires a sampled
+/// `ViewPrepassTextures::depth` texture. Register it in [`DepthPrepassCopySystems`] so
+/// [`DepthPrepassNoCopy`] yields automatically whenever `C` is active on a view with
+/// [`DepthPrepass`].
+pub fn require_sampled_depth_prepass<C: Component>(
+    mut pending: ResMut<PendingSampledDepthPrepass>,
+    views: Query<Entity, (With<DepthPrepass>, With<DepthPrepassNoCopy>, With<C>)>,
+) {
+    for entity in &views {
+        pending.0.insert(entity);
+    }
+}
 
 /// If added to a [`bevy_camera::Camera3d`] then vertex world normals will be copied to a separate texture available to the main pass.
 /// Normals will have normal map textures already applied.

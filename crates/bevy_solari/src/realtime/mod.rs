@@ -12,8 +12,8 @@ use bevy_camera::Hdr;
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
     prepass::{
-        DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass, DepthPrepassDoubleBuffer,
-        MotionVectorPrepass,
+        require_sampled_depth_prepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
+        DepthPrepassCopySystems, DepthPrepassDoubleBuffer, MotionVectorPrepass,
     },
     schedule::{Core3d, Core3dSystems},
 };
@@ -91,6 +91,10 @@ impl Plugin for SolariLightingPlugin {
                 init_solari_lighting_pipelines.after(init_gpu_resource::<RaytracingSceneBindings>),
             )
             .add_systems(ExtractSchedule, extract_solari_lighting)
+            .add_systems(
+                Render,
+                require_sampled_depth_prepass::<SolariLighting>.in_set(DepthPrepassCopySystems),
+            )
             .add_systems(
                 Render,
                 (

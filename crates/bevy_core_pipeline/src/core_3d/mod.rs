@@ -85,10 +85,12 @@ use crate::{
         AlphaMask3dDeferred, Opaque3dDeferred, DEFERRED_LIGHTING_PASS_ID_FORMAT,
         DEFERRED_PREPASS_FORMAT,
     },
+    oit::OrderIndependentTransparencySettings,
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, DepthPrepassNoCopy, MotionVectorPrepass, NormalPrepass,
-        Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
+        DepthPrepassCopySystems, DepthPrepassDoubleBuffer, DepthPrepassNoCopy,
+        MotionVectorPrepass, NormalPrepass, Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey,
+        OpaqueNoLightmap3dBinKey, PendingSampledDepthPrepass, SampledDepthPrepass,
         ViewPrepassTextures, MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
     schedule::Core3d,
@@ -127,11 +129,24 @@ impl Plugin for Core3dPlugin {
             .init_resource::<ViewBinnedRenderPhases<Opaque3dDeferred>>()
             .init_resource::<ViewBinnedRenderPhases<AlphaMask3dDeferred>>()
             .init_resource::<ViewSortedRenderPhases<Transparent3d>>()
+            .init_resource::<PendingSampledDepthPrepass>()
             .add_systems(ExtractSchedule, extract_core_3d_camera_phases)
             .add_systems(ExtractSchedule, extract_camera_prepass_phase)
+            .configure_sets(
+                Render,
+                DepthPrepassCopySystems
+                    .after(init_sampled_depth_prepass)
+                    .before(apply_sampled_depth_prepass),
+            )
             .add_systems(
                 Render,
                 (
+                    init_sampled_depth_prepass
+                        .after(RenderSystems::ExtractCommands)
+                        .before(RenderSystems::PrepareAssets),
+                    apply_sampled_depth_prepass
+                        .after(DepthPrepassCopySystems)
+                        .before(RenderSystems::PrepareAssets),
                     sort_phase_system::<Transparent3d>.in_set(RenderSystems::PhaseSort),
                     configure_occlusion_culling_view_targets
                         .after(prepare_view_targets)
@@ -772,6 +787,63 @@ pub fn check_msaa(mut deferred_views: Query<&mut Msaa, (With<Camera>, With<Defer
     }
 }
 
+/// Determines the base set of 3D views that need a sampled prepass depth copy before
+/// consumer plugins register additional requirements in [`DepthPrepassCopySystems`].
+pub fn init_sampled_depth_prepass(
+    mut pending: ResMut<PendingSampledDepthPrepass>,
+    views: Query<
+        (
+            Entity,
+            Has<DepthPrepass>,
+            Has<DepthPrepassNoCopy>,
+            Has<OcclusionCulling>,
+            Has<DepthPrepassDoubleBuffer>,
+            Has<DeferredPrepass>,
+            Has<OrderIndependentTransparencySettings>,
+        ),
+        With<ExtractedView>,
+    >,
+) {
+    pending.0.clear();
+    for (
+        entity,
+        depth_prepass,
+        depth_prepass_no_copy,
+        occlusion_culling,
+        depth_prepass_double_buffer,
+        deferred_prepass,
+        has_oit,
+    ) in &views
+    {
+        if depth_prepass
+            && (!depth_prepass_no_copy
+                || occlusion_culling
+                || depth_prepass_double_buffer
+                || deferred_prepass
+                || has_oit)
+        {
+            pending.0.insert(entity);
+        }
+    }
+}
+
+/// Syncs [`SampledDepthPrepass`] onto 3D view entities once per frame after
+/// [`DepthPrepassCopySystems`] finishes, avoiding archetype churn in steady state.
+pub fn apply_sampled_depth_prepass(
+    mut commands: Commands,
+    pending: Res<PendingSampledDepthPrepass>,
+    views: Query<(Entity, Has<SampledDepthPrepass>), With<ExtractedView>>,
+) {
+    for (entity, has_sampled_depth) in &views {
+        let want_sampled_depth = pending.0.contains(&entity);
+        if want_sampled_depth && !has_sampled_depth {
+            commands.entity(entity).insert(SampledDepthPrepass);
+        } else if !want_sampled_depth && has_sampled_depth {
+            commands.entity(entity).remove::<SampledDepthPrepass>();
+        }
+    }
+}
+
 // Prepares the textures used by the prepass
 pub fn prepare_prepass_textures(
     mut commands: Commands,
@@ -788,9 +860,7 @@ pub fn prepare_prepass_textures(
         &ExtractedCamera,
         &ExtractedView,
         &Msaa,
-        Has<DepthPrepass>,
-        Has<DepthPrepassNoCopy>,
-        Has<OcclusionCulling>,
+        Has<SampledDepthPrepass>,
         Has<NormalPrepass>,
         Has<MotionVectorPrepass>,
         Has<DeferredPrepass>,
@@ -815,9 +885,7 @@ pub fn prepare_prepass_textures(
         camera,
         view,
         msaa,
-        depth_prepass,
-        depth_prepass_no_copy,
-        occlusion_culling,
+        sampled_depth_prepass,
         normal_prepass,
         motion_vector_prepass,
         deferred_prepass,
@@ -840,7 +908,7 @@ pub fn prepare_prepass_textures(
 
         let size = physical_target_size.to_extents();
 
-        let copy_depth = depth_prepass && (!depth_prepass_no_copy || occlusion_culling);
+        let copy_depth = sampled_depth_prepass;
         let cached_depth_texture1 = copy_depth.then(|| {
             depth_textures1
                 .entry(camera.target.clone())
@@ -1063,5 +1131,135 @@ fn package_double_buffered_depth_texture(
         }
         (Some(t1), Some(t2)) => Some(DepthStencilAttachment::new(t2, Some(t1), Some(0.0), None)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prepass::require_sampled_depth_prepass;
+    use bevy_ecs::schedule::Schedule;
+    use bevy_math::{Mat4, UVec4};
+    use bevy_render::view::RetainedViewEntity;
+    use bevy_transform::components::GlobalTransform;
+
+    #[derive(Component)]
+    struct TestDepthConsumer;
+
+    fn dummy_extracted_view(entity: Entity) -> ExtractedView {
+        ExtractedView {
+            retained_view_entity: RetainedViewEntity::new(entity.into(), None, 0),
+            clip_from_view: Mat4::IDENTITY,
+            world_from_view: GlobalTransform::IDENTITY,
+            clip_from_world: None,
+            viewport: UVec4::new(0, 0, 1280, 720),
+            color_grading: Default::default(),
+            invert_culling: false,
+            target_format: TextureFormat::Rgba8UnormSrgb,
+        }
+    }
+
+    #[test]
+    fn sampled_depth_prepass_consumer_matrix() {
+        let mut world = World::new();
+        world.init_resource::<PendingSampledDepthPrepass>();
+
+        let mut schedule = Schedule::default();
+        schedule.configure_sets(
+            DepthPrepassCopySystems
+                .after(init_sampled_depth_prepass)
+                .before(apply_sampled_depth_prepass),
+        );
+        schedule.add_systems((
+            init_sampled_depth_prepass,
+            require_sampled_depth_prepass::<TestDepthConsumer>.in_set(DepthPrepassCopySystems),
+            apply_sampled_depth_prepass.after(DepthPrepassCopySystems),
+        ));
+
+        let plain_depth = world.spawn_empty().id();
+        world
+            .entity_mut(plain_depth)
+            .insert((dummy_extracted_view(plain_depth), DepthPrepass));
+
+        let no_copy_only = world.spawn_empty().id();
+        world.entity_mut(no_copy_only).insert((
+            dummy_extracted_view(no_copy_only),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+        ));
+
+        let with_occlusion = world.spawn_empty().id();
+        world.entity_mut(with_occlusion).insert((
+            dummy_extracted_view(with_occlusion),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+            OcclusionCulling,
+        ));
+
+        let with_double_buffer = world.spawn_empty().id();
+        world.entity_mut(with_double_buffer).insert((
+            dummy_extracted_view(with_double_buffer),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+            DepthPrepassDoubleBuffer,
+        ));
+
+        let with_deferred = world.spawn_empty().id();
+        world.entity_mut(with_deferred).insert((
+            dummy_extracted_view(with_deferred),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+            DeferredPrepass,
+        ));
+
+        let with_oit = world.spawn_empty().id();
+        world.entity_mut(with_oit).insert((
+            dummy_extracted_view(with_oit),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+            OrderIndependentTransparencySettings::default(),
+        ));
+
+        let with_external = world.spawn_empty().id();
+        world.entity_mut(with_external).insert((
+            dummy_extracted_view(with_external),
+            DepthPrepass,
+            DepthPrepassNoCopy,
+            TestDepthConsumer,
+        ));
+
+        let no_prepass = world.spawn_empty().id();
+        world.entity_mut(no_prepass).insert((
+            dummy_extracted_view(no_prepass),
+            DepthPrepassNoCopy,
+            TestDepthConsumer,
+        ));
+
+        schedule.run(&mut world);
+
+        assert!(world.entity(plain_depth).contains::<SampledDepthPrepass>());
+        assert!(!world.entity(no_copy_only).contains::<SampledDepthPrepass>());
+        assert!(world
+            .entity(with_occlusion)
+            .contains::<SampledDepthPrepass>());
+        assert!(world
+            .entity(with_double_buffer)
+            .contains::<SampledDepthPrepass>());
+        assert!(world.entity(with_deferred).contains::<SampledDepthPrepass>());
+        assert!(world.entity(with_oit).contains::<SampledDepthPrepass>());
+        assert!(world.entity(with_external).contains::<SampledDepthPrepass>());
+        assert!(!world.entity(no_prepass).contains::<SampledDepthPrepass>());
+
+        // Dynamic removal of the consumer must drop `SampledDepthPrepass` on the next frame.
+        world
+            .entity_mut(with_external)
+            .remove::<TestDepthConsumer>();
+        schedule.run(&mut world);
+        assert!(!world.entity(with_external).contains::<SampledDepthPrepass>());
+
+        // Re-adding the consumer restores `SampledDepthPrepass`.
+        world.entity_mut(with_external).insert(TestDepthConsumer);
+        schedule.run(&mut world);
+        assert!(world.entity(with_external).contains::<SampledDepthPrepass>());
     }
 }

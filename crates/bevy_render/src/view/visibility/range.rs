@@ -267,3 +267,81 @@ pub fn write_render_visibility_ranges(
         .write_buffer(&render_device, &render_queue);
     render_visibility_ranges.buffer_dirty = false;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::entity::Entity;
+
+    #[test]
+    fn incremental_visibility_ranges_match_full_rebuild() {
+        let mut ranges = RenderVisibilityRanges::default();
+        let mut expected: MainEntityHashMap<VisibilityRange> = Default::default();
+
+        let mk_range = |seed: u32| VisibilityRange {
+            start_margin: (seed % 7) as f32..(seed % 7 + 5) as f32,
+            end_margin: (20 + (seed % 11)) as f32..(30 + (seed % 11)) as f32,
+            use_aabb: (seed & 1) == 0,
+        };
+
+        // Insert 32 entities, modify half, remove a subset, and re-insert.
+        let entities: Vec<MainEntity> = (1u32..=32)
+            .map(|i| MainEntity::from(Entity::from_raw_u32(i).unwrap()))
+            .collect();
+
+        for (i, &e) in entities.iter().enumerate() {
+            let r = mk_range(i as u32);
+            ranges.insert(e, &r);
+            expected.insert(e, r);
+        }
+        ranges.rebuild_buffer_if_dirty();
+        // Record stable index of an entity that will remain untouched through edits/removals.
+        let untouched = entities[1];
+        let untouched_idx_before = ranges.lod_index_for_entity(untouched).unwrap();
+
+        for (i, &e) in entities.iter().enumerate() {
+            if i % 3 == 0 {
+                ranges.remove(e);
+                expected.remove(&e);
+            } else if i % 2 == 0 {
+                let r = mk_range(i as u32 + 100);
+                ranges.insert(e, &r);
+                expected.insert(e, r);
+            }
+        }
+        // Re-insert one removed entity with a fresh range.
+        let reinserted = entities[0];
+        let fresh_r = mk_range(77);
+        ranges.insert(reinserted, &fresh_r);
+        expected.insert(reinserted, fresh_r);
+        ranges.rebuild_buffer_if_dirty();
+
+        // Untouched entity's baked GPU buffer index must stay stable across removals/inserts.
+        assert_eq!(ranges.lod_index_for_entity(untouched), Some(untouched_idx_before));
+
+        // Build a fresh reference from scratch and compare per-entity membership, crossfade, and
+        // exact range-slot resolution.
+        let mut reference = RenderVisibilityRanges::default();
+        for (&e, r) in &expected {
+            reference.insert(e, r);
+        }
+        reference.rebuild_buffer_if_dirty();
+
+        assert_eq!(ranges.buffer.len(), ranges.range_to_index.len());
+        assert!(ranges.buffer.len() >= reference.buffer.len());
+        for &e in &entities {
+            let inc_idx = ranges.lod_index_for_entity(e);
+            let ref_idx = reference.lod_index_for_entity(e);
+            assert_eq!(inc_idx.is_some(), ref_idx.is_some());
+            assert_eq!(
+                ranges.entity_has_crossfading_visibility_ranges(e),
+                reference.entity_has_crossfading_visibility_ranges(e)
+            );
+            if let Some(expected_range) = expected.get(&e) {
+                let mapped = ranges.range_to_index.get(expected_range).copied();
+                assert_eq!(inc_idx, mapped);
+                assert!((inc_idx.unwrap().get() as usize) < ranges.buffer.len());
+            }
+        }
+    }
+}

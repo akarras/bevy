@@ -793,12 +793,17 @@ where
 
 const ANIMATION_COMMIT_EPSILON: f32 = 1e-6;
 
-/// Compares two animatable property values for approximate equality (within
-/// `1e-6` for floating-point transform/math types) so unchanged animated fields
-/// do not trigger ECS change detection.
+/// Compares two animatable property values so unchanged animated fields do not
+/// trigger ECS change detection.
+///
+/// Uses `ANIMATION_COMMIT_EPSILON` (`1e-6`) only for 3D bone transform types
+/// (`Transform`, `Vec3`, `Quat`), where interpolation float noise and antipodal
+/// quaternion flips are visually imperceptible. Generic scalar and vector
+/// properties (`f32`, `Vec2`, `Vec3A`, `Vec4`, `bool`) require exact equality so
+/// small legitimate non-zero property updates are never suppressed.
 #[inline]
 fn animatable_approx_eq<A: 'static>(current: &A, next: &A) -> Option<bool> {
-    use bevy_math::{ops, Quat, Vec2, Vec3, Vec3A, Vec4};
+    use bevy_math::{Quat, Vec2, Vec3, Vec3A, Vec4};
     use bevy_transform::components::Transform;
 
     let type_id = TypeId::of::<A>();
@@ -843,22 +848,22 @@ fn animatable_approx_eq<A: 'static>(current: &A, next: &A) -> Option<bool> {
     if type_id == TypeId::of::<f32>() {
         let current = (current as &dyn Any).downcast_ref::<f32>().unwrap();
         let next = (next as &dyn Any).downcast_ref::<f32>().unwrap();
-        return Some(ops::abs(*current - *next) <= ANIMATION_COMMIT_EPSILON);
+        return Some(current == next);
     }
     if type_id == TypeId::of::<Vec2>() {
         let current = (current as &dyn Any).downcast_ref::<Vec2>().unwrap();
         let next = (next as &dyn Any).downcast_ref::<Vec2>().unwrap();
-        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+        return Some(current == next);
     }
     if type_id == TypeId::of::<Vec3A>() {
         let current = (current as &dyn Any).downcast_ref::<Vec3A>().unwrap();
         let next = (next as &dyn Any).downcast_ref::<Vec3A>().unwrap();
-        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+        return Some(current == next);
     }
     if type_id == TypeId::of::<Vec4>() {
         let current = (current as &dyn Any).downcast_ref::<Vec4>().unwrap();
         let next = (next as &dyn Any).downcast_ref::<Vec4>().unwrap();
-        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+        return Some(current == next);
     }
     if type_id == TypeId::of::<bool>() {
         let current = (current as &dyn Any).downcast_ref::<bool>().unwrap();
@@ -949,5 +954,14 @@ mod tests {
             .downcast::<Vec3>()
             .unwrap();
         assert_eq!(*value, Vec3::new(1., 0., 0.));
+    }
+
+    #[test]
+    fn test_animatable_approx_eq_preserves_small_generic_floats() {
+        assert_eq!(animatable_approx_eq(&0.0_f32, &0.0000005_f32), Some(false));
+        assert_eq!(animatable_approx_eq(&0.5_f32, &0.5_f32), Some(true));
+        let q = bevy_math::Quat::from_rotation_y(0.75);
+        let neg_q = bevy_math::Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        assert_eq!(animatable_approx_eq(&q, &neg_q), Some(true));
     }
 }

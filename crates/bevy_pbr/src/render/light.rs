@@ -516,13 +516,10 @@ pub fn extract_lights(
                     .entry(TypeId::of::<Mesh3d>())
                     .or_default()
                     .entities;
-                extracted_entities.clear();
                 let visible_mesh_entities = cubemap_visible_entities.get(face_index as usize);
-                extracted_entities.extend(
-                    visible_mesh_entities
-                        .entities
-                        .iter()
-                        .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+                visibility_extraction_system_param.extract_mesh3d_visible_entities(
+                    &visible_mesh_entities.entities,
+                    extracted_entities,
                 );
             }
 
@@ -644,12 +641,9 @@ pub fn extract_lights(
                 .entry(TypeId::of::<Mesh3d>())
                 .or_default()
                 .entities;
-            entities_cpu_culling.clear();
-            entities_cpu_culling.extend(
-                visible_entities
-                    .entities
-                    .iter()
-                    .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+            visibility_extraction_system_param.extract_mesh3d_visible_entities(
+                &visible_entities.entities,
+                entities_cpu_culling,
             );
 
             // Clear out visible entity lists corresponding to subviews that no
@@ -813,17 +807,15 @@ pub fn extract_lights(
                         .entry(TypeId::of::<Mesh3d>())
                         .or_default()
                         .entities;
-                    extracted_entities.clear();
                     let Some(visible_mesh_entities) =
                         visible_mesh_entities_list.get(subview_index as usize)
                     else {
+                        extracted_entities.clear();
                         continue;
                     };
-                    extracted_entities.extend(
-                        visible_mesh_entities
-                            .entities
-                            .iter()
-                            .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+                    visibility_extraction_system_param.extract_mesh3d_visible_entities(
+                        &visible_mesh_entities.entities,
+                        extracted_entities,
                     );
                 }
             }

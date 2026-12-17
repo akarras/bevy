@@ -62,8 +62,10 @@ pub fn early_prepass(
         (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
 
-    // When two-phase occlusion culling is active, `late_prepass` will overwrite
-    // `prepass_depth_texture` with the complete depth buffer before any consumer reads it.
+    // When two-phase occlusion culling is active, `late_prepass` overwrites
+    // `prepass_depth_texture` with the complete depth buffer before any post-prepass consumer
+    // reads it (note: custom passes scheduled between early and late prepass must read the
+    // main depth attachment or disable occlusion culling rather than sampling prepass depth).
     let copy_depth = !occlusion_culling || no_indirect_drawing;
 
     run_prepass_system(

@@ -2,7 +2,10 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
 use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{
-    prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
+    prepass::{
+        require_sampled_depth_prepass, DepthPrepass, DepthPrepassCopySystems, NormalPrepass,
+        ViewPrepassTextures,
+    },
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
@@ -76,6 +79,8 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
             .add_systems(
                 Render,
                 (
+                    require_sampled_depth_prepass::<ScreenSpaceAmbientOcclusion>
+                        .in_set(DepthPrepassCopySystems),
                     prepare_ssao_pipelines.in_set(RenderSystems::Prepare),
                     prepare_ssao_textures.in_set(RenderSystems::PrepareResources),
                     prepare_ssao_bind_groups.in_set(RenderSystems::PrepareBindGroups),

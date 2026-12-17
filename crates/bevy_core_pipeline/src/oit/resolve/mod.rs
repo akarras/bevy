@@ -1,7 +1,9 @@
 use core::num::NonZero;
 
 use super::OitBuffers;
-use crate::{oit::OrderIndependentTransparencySettings, prepass::DepthPrepass, FullscreenShader};
+use crate::{
+    oit::OrderIndependentTransparencySettings, prepass::SampledDepthPrepass, FullscreenShader,
+};
 use bevy_app::Plugin;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
 use bevy_derive::Deref;
@@ -156,7 +158,7 @@ pub fn queue_oit_resolve_pipeline(
             Entity,
             &ExtractedView,
             &OrderIndependentTransparencySettings,
-            Has<DepthPrepass>,
+            Has<SampledDepthPrepass>,
         ),
         (
             With<OrderIndependentTransparencySettings>,

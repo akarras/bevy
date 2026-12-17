@@ -6,7 +6,9 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{AssetServer, Handle};
 use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, DEPTH_PREPASS_TEXTURE_SUPPORTED},
-    prepass::{DeferredPrepass, DepthPrepass},
+    prepass::{
+        require_sampled_depth_prepass, DeferredPrepass, DepthPrepass, DepthPrepassCopySystems,
+    },
     schedule::{Core3d, Core3dSystems},
     FullscreenShader,
 };
@@ -206,6 +208,11 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
             .add_systems(
                 RenderStartup,
                 init_screen_space_reflections_pipeline.after(MeshPipelineSystems),
+            )
+            .add_systems(
+                Render,
+                require_sampled_depth_prepass::<ScreenSpaceReflectionsUniform>
+                    .in_set(DepthPrepassCopySystems),
             )
             .add_systems(Render, prepare_ssr_pipelines.in_set(RenderSystems::Prepare))
             .add_systems(

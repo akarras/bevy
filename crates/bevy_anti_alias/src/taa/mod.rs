@@ -2,7 +2,10 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
 use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride, Viewport};
 use bevy_core_pipeline::{
-    prepass::{DepthPrepass, MotionVectorPrepass, ViewPrepassTextures},
+    prepass::{
+        require_sampled_depth_prepass, DepthPrepass, DepthPrepassCopySystems, MotionVectorPrepass,
+        ViewPrepassTextures,
+    },
     schedule::{Core3d, Core3dSystems},
     FullscreenShader,
 };
@@ -65,6 +68,8 @@ impl Plugin for TemporalAntiAliasPlugin {
             .add_systems(
                 Render,
                 (
+                    require_sampled_depth_prepass::<TemporalAntiAliasing>
+                        .in_set(DepthPrepassCopySystems),
                     prepare_taa_jitter.in_set(RenderSystems::PrepareViews),
                     prepare_taa_pipelines.in_set(RenderSystems::Prepare),
                     // Inserts each view's `TaaUniform` before the uniforms upload.

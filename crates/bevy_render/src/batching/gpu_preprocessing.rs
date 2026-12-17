@@ -2765,9 +2765,12 @@ pub fn write_batched_instance_buffers<GFBD>(
         }
     }
 
+    // Stay serial only when there is a single thread/task or both task count and work volume
+    // are small (avoiding ComputeTaskPool wakeup overhead without disabling parallelism for
+    // large scenes that have <= 8 active render phases).
     if ComputeTaskPool::get().thread_num() <= 1
-        || buffer_task_count <= 8
-        || work_item_count < 256
+        || buffer_task_count <= 1
+        || (buffer_task_count <= 8 && work_item_count < 256)
     {
         current_input_buffer
             .buffer
@@ -3181,9 +3184,11 @@ pub fn write_indirect_parameters_buffers(
         })
         .sum();
 
+    // Stay serial only when there is a single thread/phase or both phase count and total work
+    // volume are small.
     if ComputeTaskPool::get().thread_num() <= 1
-        || indirect_parameters_buffers.len() <= 8
-        || total_items < 256
+        || indirect_parameters_buffers.len() <= 1
+        || (indirect_parameters_buffers.len() <= 8 && total_items < 256)
     {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             phase_indirect_parameters_buffers

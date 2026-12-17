@@ -63,13 +63,14 @@ fn YCoCg_to_RGB(ycocg: vec3<f32>) -> vec3<f32> {
     let r = ycocg.x + ycocg.y - ycocg.z;
     let g = ycocg.x + ycocg.z;
     let b = ycocg.x - ycocg.y - ycocg.z;
-    // Preserve negative wide-gamut (Rec.2020) components instead of saturating to 0;
-    // under TONEMAP, cap the upper bound at 1.0 so YCoCg AABB corners cannot overshoot
-    // into f16 overflow during `reverse_tonemap`.
+    // Clamp negative YCoCg AABB-corner overshoots to 0.0 (valid linear scene light is
+    // non-negative in both Rec.709 and Rec.2020 working spaces, so this preserves wide-gamut
+    // colors while preventing negative fringes in TAA history and bloom). Under TONEMAP, also
+    // cap at 1.0 so `reverse_tonemap` cannot overflow f16.
 @if(TONEMAP)
-    return min(vec3(r, g, b), vec3(1.0));
+    return clamp(vec3(r, g, b), vec3(0.0), vec3(1.0));
 @else
-    return vec3(r, g, b);
+    return max(vec3(r, g, b), vec3(0.0));
 }
 
 fn clip_towards_aabb_center(history_color: vec3<f32>, current_color: vec3<f32>, aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> vec3<f32> {

@@ -5,7 +5,7 @@ use super::{
 use crate::*;
 use bevy_camera::{Camera3d, Projection};
 use bevy_core_pipeline::{
-    prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
+    prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass, SampledDepthPrepass},
     tonemapping::{DebandDither, Tonemapping},
 };
 use bevy_derive::{Deref, DerefMut};
@@ -57,7 +57,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             (Has<ScreenSpaceAmbientOcclusion>, Has<DistanceFog>),
             (
                 Has<NormalPrepass>,
-                Has<DepthPrepass>,
+                Has<SampledDepthPrepass>,
                 Has<MotionVectorPrepass>,
                 Has<DeferredPrepass>,
             ),
@@ -79,7 +79,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         dither,
         shadow_filter_method,
         (ssao, distance_fog),
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
+        (normal_prepass, sampled_depth_prepass, motion_vector_prepass, deferred_prepass),
         temporal_jitter,
         projection,
         has_environment_maps,
@@ -92,7 +92,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         if normal_prepass {
             view_key |= MeshPipelineKey::NORMAL_PREPASS;
         }
-        if depth_prepass {
+        if sampled_depth_prepass {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
         }
         if motion_vector_prepass {

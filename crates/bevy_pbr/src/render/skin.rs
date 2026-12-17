@@ -312,35 +312,7 @@ pub fn prepare_skins(
         .extend(uniform.current_dirty_ranges.iter().cloned());
 
     if !uniform.upload_ranges.is_empty() {
-        uniform.upload_ranges.sort_unstable_by_key(|r| r.start);
-
-        let mut merged_start = 0usize;
-        let mut merged_end = 0usize;
-        for range in &uniform.upload_ranges {
-            let start = range.start.min(staging_len);
-            let end = range.end.min(staging_len);
-            if start >= end {
-                continue;
-            }
-            if merged_start == merged_end {
-                merged_start = start;
-                merged_end = end;
-            } else if start <= merged_end.saturating_add(DIRTY_RANGE_MERGE_GAP) {
-                merged_end = merged_end.max(end);
-            } else {
-                let byte_offset = (merged_start * size_of::<Mat4>()) as u64;
-                render_queue.write_buffer(
-                    &uniform.current_buffer,
-                    byte_offset,
-                    bytemuck::must_cast_slice(
-                        &uniform.current_staging_buffer[merged_start..merged_end],
-                    ),
-                );
-                merged_start = start;
-                merged_end = end;
-            }
-        }
-        if merged_start < merged_end {
+        coalesce_dirty_ranges(&mut uniform.upload_ranges, staging_len, |merged_start, merged_end| {
             let byte_offset = (merged_start * size_of::<Mat4>()) as u64;
             render_queue.write_buffer(
                 &uniform.current_buffer,
@@ -349,7 +321,7 @@ pub fn prepare_skins(
                     &uniform.current_staging_buffer[merged_start..merged_end],
                 ),
             );
-        }
+        });
     }
 
     // Carry this frame's dirty ranges into `prev_dirty_ranges` for next frame's
@@ -668,5 +640,140 @@ pub fn no_automatic_skin_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+/// Sorts, clamps to `staging_len`, and merges dirty joint-matrix ranges separated by at most
+/// [`DIRTY_RANGE_MERGE_GAP`], invoking `emit(start, end)` for each coalesced sub-range.
+fn coalesce_dirty_ranges(
+    ranges: &mut [Range<usize>],
+    staging_len: usize,
+    mut emit: impl FnMut(usize, usize),
+) {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut merged_start = 0usize;
+    let mut merged_end = 0usize;
+    for range in ranges.iter() {
+        let start = range.start.min(staging_len);
+        let end = range.end.min(staging_len);
+        if start >= end {
+            continue;
+        }
+        if merged_start == merged_end {
+            merged_start = start;
+            merged_end = end;
+        } else if start <= merged_end.saturating_add(DIRTY_RANGE_MERGE_GAP) {
+            merged_end = merged_end.max(end);
+        } else {
+            emit(merged_start, merged_end);
+            merged_start = start;
+            merged_end = end;
+        }
+    }
+    if merged_start < merged_end {
+        emit(merged_start, merged_end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::Vec3;
+
+    #[test]
+    fn double_buffered_dirty_ranges_match_full_upload() {
+        // Simulate double-buffered GPU buffers A and B across 4 frames with adds, updates,
+        // skips, and removals.
+        let mut gpu_current = vec![Mat4::ZERO; 64];
+        let mut gpu_prev = vec![Mat4::ZERO; 64];
+        let mut staging = vec![Mat4::ZERO; 64];
+        let mut prev_dirty: Vec<Range<usize>> = Vec::new();
+        let mut curr_dirty: Vec<Range<usize>> = Vec::new();
+        let mut upload: Vec<Range<usize>> = Vec::new();
+
+        let step = |staging: &[Mat4],
+                    gpu_current: &mut Vec<Mat4>,
+                    gpu_prev: &mut Vec<Mat4>,
+                    prev_dirty: &mut Vec<Range<usize>>,
+                    curr_dirty: &mut Vec<Range<usize>>,
+                    upload: &mut Vec<Range<usize>>| {
+            mem::swap(gpu_current, gpu_prev);
+            upload.clear();
+            upload.extend(prev_dirty.iter().cloned());
+            upload.extend(curr_dirty.iter().cloned());
+            coalesce_dirty_ranges(upload, staging.len(), |s, e| {
+                gpu_current[s..e].copy_from_slice(&staging[s..e]);
+            });
+            mem::swap(prev_dirty, curr_dirty);
+            curr_dirty.clear();
+        };
+
+        // Frame 1: add skin A at [0..4] and skin B at [40..44] (separated > merge gap).
+        for i in 0..4 {
+            staging[i] = Mat4::from_scale(Vec3::splat((i + 1) as f32));
+        }
+        for i in 40..44 {
+            staging[i] = Mat4::from_scale(Vec3::splat((i + 1) as f32));
+        }
+        curr_dirty.push(0..4);
+        curr_dirty.push(40..44);
+        let frame1 = staging.clone();
+        step(
+            &staging,
+            &mut gpu_current,
+            &mut gpu_prev,
+            &mut prev_dirty,
+            &mut curr_dirty,
+            &mut upload,
+        );
+        assert_eq!(gpu_current, frame1);
+
+        // Frame 2: only skin A updates; skin B stays untouched. Both gpu_current and gpu_prev
+        // must remain bit-exact with frame 2 and frame 1 respectively.
+        for i in 0..4 {
+            staging[i] = Mat4::from_scale(Vec3::splat((i + 10) as f32));
+        }
+        curr_dirty.push(0..4);
+        let frame2 = staging.clone();
+        step(
+            &staging,
+            &mut gpu_current,
+            &mut gpu_prev,
+            &mut prev_dirty,
+            &mut curr_dirty,
+            &mut upload,
+        );
+        assert_eq!(gpu_current, frame2);
+        assert_eq!(gpu_prev, frame1);
+
+        // Frame 3: neither skin changes (idle frame); gpu_current must still match frame2!
+        let frame3 = staging.clone();
+        step(
+            &staging,
+            &mut gpu_current,
+            &mut gpu_prev,
+            &mut prev_dirty,
+            &mut curr_dirty,
+            &mut upload,
+        );
+        assert_eq!(gpu_current, frame3);
+        assert_eq!(gpu_prev, frame2);
+
+        // Frame 4: skin B updates near an out-of-bounds clamp edge.
+        for i in 40..44 {
+            staging[i] = Mat4::from_scale(Vec3::splat((i + 50) as f32));
+        }
+        curr_dirty.push(40..44);
+        let frame4 = staging.clone();
+        step(
+            &staging,
+            &mut gpu_current,
+            &mut gpu_prev,
+            &mut prev_dirty,
+            &mut curr_dirty,
+            &mut upload,
+        );
+        assert_eq!(gpu_current, frame4);
+        assert_eq!(gpu_prev, frame3);
     }
 }

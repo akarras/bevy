@@ -633,16 +633,13 @@ pub fn extract_cameras(
                     .classes
                     .entry(*visibility_class)
                     .or_default();
-                render_view_visible_entities.entities.clear();
                 if *visibility_class == mesh3d_visibility_class {
-                    // 3D meshes do not have synced render-world entities, so skip
-                    // per-entity `RenderEntity` lookups and emit `Entity::PLACEHOLDER`.
-                    render_view_visible_entities.entities.extend(
-                        visible_mesh_entities
-                            .iter()
-                            .map(|main_entity| (Entity::PLACEHOLDER, MainEntity::from(*main_entity))),
+                    visibility_extraction_system_param.extract_mesh3d_visible_entities(
+                        visible_mesh_entities,
+                        &mut render_view_visible_entities.entities,
                     );
                 } else {
+                    render_view_visible_entities.entities.clear();
                     render_view_visible_entities
                         .entities
                         .reserve(visible_mesh_entities.len());

@@ -447,9 +447,7 @@ macro_rules! change_detection_mut_impl {
             fn set_changed(&mut self) {
                 *self.ticks.changed = self.ticks.this_run;
                 self.ticks.changed_by.assign(MaybeLocation::caller());
-                if let Some(summary_tick) = self.ticks.summary_tick
-                    && summary_tick.get() != self.ticks.this_run
-                {
+                if let Some(summary_tick) = self.ticks.summary_tick {
                     summary_tick.set(self.ticks.this_run);
                 }
             }
@@ -460,9 +458,7 @@ macro_rules! change_detection_mut_impl {
                 *self.ticks.changed = self.ticks.this_run;
                 *self.ticks.added = self.ticks.this_run;
                 self.ticks.changed_by.assign(MaybeLocation::caller());
-                if let Some(summary_tick) = self.ticks.summary_tick
-                    && summary_tick.get() != self.ticks.this_run
-                {
+                if let Some(summary_tick) = self.ticks.summary_tick {
                     summary_tick.set(self.ticks.this_run);
                 }
             }

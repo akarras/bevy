@@ -1,6 +1,7 @@
 //! Contact shadows implemented via screenspace raymarching.
 
 use bevy_app::{App, Plugin};
+use bevy_core_pipeline::prepass::{require_sampled_depth_prepass, DepthPrepassCopySystems};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
@@ -110,7 +111,11 @@ impl Plugin for ContactShadowsPlugin {
             .init_gpu_resource::<ContactShadowsBuffer>()
             .add_systems(
                 Render,
-                prepare_contact_shadows_settings.in_set(RenderSystems::PrepareResources),
+                (
+                    require_sampled_depth_prepass::<ContactShadows>
+                        .in_set(DepthPrepassCopySystems),
+                    prepare_contact_shadows_settings.in_set(RenderSystems::PrepareResources),
+                ),
             );
     }
 }
