@@ -92,6 +92,7 @@ impl Plugin for AutoExposurePlugin {
             .add_systems(
                 Core3d,
                 auto_exposure
+                    .before(crate::bloom::bloom)
                     .before(tonemapping)
                     .in_set(Core3dSystems::PostProcess),
             );

@@ -1,6 +1,6 @@
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
-use bevy_camera::{Camera, Camera3d};
+use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride, Viewport};
 use bevy_core_pipeline::{
     prepass::{DepthPrepass, MotionVectorPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
@@ -16,7 +16,7 @@ use bevy_ecs::{
     system::{Commands, Query, Res, ResMut},
 };
 use bevy_image::ToExtents;
-use bevy_math::vec2;
+use bevy_math::{vec2, UVec4, Vec2, Vec4};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
     camera::{ExtractedCamera, MipBias, TemporalJitter},
@@ -152,6 +152,7 @@ pub fn temporal_anti_alias(
         &TemporalAntiAliasPipelineId,
         &DynamicUniformIndex<TaaUniform>,
         &Msaa,
+        Option<&MainPassResolutionOverride>,
     )>,
     pipelines: Option<Res<TaaPipeline>>,
     uniforms: Res<ComponentUniforms<TaaUniform>>,
@@ -166,6 +167,7 @@ pub fn temporal_anti_alias(
         taa_pipeline_id,
         uniform_offset,
         msaa,
+        resolution_override,
     ) = view.into_inner();
 
     if *msaa != Msaa::Off {
@@ -235,8 +237,10 @@ pub fn temporal_anti_alias(
 
     taa_pass.set_render_pipeline(taa_pipeline);
     taa_pass.set_bind_group(0, &taa_bind_group, &[uniform_offset.index()]);
-    if let Some(viewport) = camera.viewport.as_ref() {
-        taa_pass.set_camera_viewport(viewport);
+    if let Some(viewport) =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+    {
+        taa_pass.set_camera_viewport(&viewport);
     }
     taa_pass.draw(0..3, 0..1);
 
@@ -417,14 +421,22 @@ pub struct TemporalAntiAliasHistoryTextures {
     read: CachedTexture,
     /// The exposure the view renders with this frame, which `write` stores the history at.
     exposure: f32,
+    /// The active main-pass viewport `(x, y, width, height)` in physical pixels when `write`
+    /// was populated.
+    viewport: UVec4,
 }
 
 /// The per-view TAA settings the shader reads.
 #[derive(Component, Clone, Copy, ShaderType)]
 pub struct TaaUniform {
+    /// The active main-pass viewport in normalized target-texture coordinates:
+    /// `(origin.x, origin.y, size.x, size.y) / physical_target_size`.
+    viewport_uv: Vec4,
     /// The view's exposure divided by the exposure the history was stored at, which rescales the
     /// history to this frame's exposure.
     history_exposure_correction: f32,
+    /// Non-zero when the active main-pass viewport changed since history was written.
+    reset_history: u32,
 }
 
 /// The factor that rescales history stored at `history_exposure` to `exposure`, or 1 when there
@@ -447,11 +459,12 @@ fn prepare_taa_history_textures(
             &ExtractedView,
             &ExtractedCamera,
             Option<&TemporalAntiAliasHistoryTextures>,
+            Option<&MainPassResolutionOverride>,
         ),
         With<TemporalAntiAliasing>,
     >,
 ) {
-    for (entity, view, camera, history) in &cameras {
+    for (entity, view, camera, history, resolution_override) in &cameras {
         if let Some(physical_target_size) = camera.physical_target_size {
             let mut texture_descriptor = TextureDescriptor {
                 label: None,
@@ -476,13 +489,35 @@ fn prepare_taa_history_textures(
                 (history_2_texture, history_1_texture)
             };
 
+            let active_viewport =
+                Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+            let viewport = match active_viewport {
+                Some(vp) => UVec4::new(
+                    vp.physical_position.x,
+                    vp.physical_position.y,
+                    vp.physical_size.x,
+                    vp.physical_size.y,
+                ),
+                None => UVec4::new(0, 0, physical_target_size.x, physical_target_size.y),
+            };
+            let target_size = physical_target_size.as_vec2().max(Vec2::ONE);
+            let viewport_uv = Vec4::new(
+                viewport.x as f32 / target_size.x,
+                viewport.y as f32 / target_size.y,
+                viewport.z as f32 / target_size.x,
+                viewport.w as f32 / target_size.y,
+            );
+            let viewport_changed = history.is_some_and(|history| history.viewport != viewport);
+
             // Last frame's `write` texture is this frame's `read` texture, so last frame's exposure
             // is the history's.
             let uniform = TaaUniform {
+                viewport_uv,
                 history_exposure_correction: history_exposure_correction(
                     camera.exposure,
                     history.map(|history| history.exposure),
                 ),
+                reset_history: u32::from(viewport_changed),
             };
 
             commands.entity(entity).insert((
@@ -490,6 +525,7 @@ fn prepare_taa_history_textures(
                     write,
                     read,
                     exposure: camera.exposure,
+                    viewport,
                 },
                 uniform,
             ));

@@ -1835,17 +1835,35 @@ pub fn get_mesh_instance_world_from_local(
 }
 
 pub(crate) trait MaterialPropertiesExt {
-    fn prepass_reads_material(&self) -> bool;
+    fn prepass_reads_material(
+        &self,
+        mesh_key: MeshPipelineKey,
+        emulate_unclipped_depth: bool,
+    ) -> bool;
 }
 
 impl MaterialPropertiesExt for MaterialProperties {
-    fn prepass_reads_material(&self) -> bool {
-        // The default prepass shaders don't need the material's bind group,
-        // but for user provided prepass shaders currently we don't have a way to know this
-        // because the material's bind group is used for both prepass and the other passes.
-        //
-        // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
-        self.get_shader(PrepassVertexShader).is_some()
-            || self.get_shader(PrepassFragmentShader).is_some()
+    fn prepass_reads_material(
+        &self,
+        mesh_key: MeshPipelineKey,
+        emulate_unclipped_depth: bool,
+    ) -> bool {
+        // A custom prepass vertex shader may read from the material's bind group even when
+        // no fragment shader runs.
+        if self.get_shader(PrepassVertexShader).is_some() {
+            return true;
+        }
+        // A custom prepass fragment shader only reads the material's bind group when a
+        // material-reading fragment shader is actually required: color targets (normals,
+        // motion vectors, deferred), alpha discard, or emulated unclipped depth.
+        // Depth-only opaque prepasses (including `VISIBILITY_RANGE_DITHER`, which runs
+        // `prepass.wesl`'s material-free dither fragment shader) do not read the material.
+        let needs_material_fragment = mesh_key.intersects(
+            MeshPipelineKey::NORMAL_PREPASS
+                | MeshPipelineKey::MOTION_VECTOR_PREPASS
+                | MeshPipelineKey::DEFERRED_PREPASS
+                | MeshPipelineKey::MAY_DISCARD,
+        ) || emulate_unclipped_depth;
+        needs_material_fragment && self.get_shader(PrepassFragmentShader).is_some()
     }
 }

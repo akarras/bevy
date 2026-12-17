@@ -13,7 +13,7 @@ use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
-    prepass::MotionVectorPrepass,
+    prepass::{DepthPrepassNoCopy, MotionVectorPrepass},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
@@ -59,6 +59,7 @@ use bevy_render::{
         no_gpu_preprocessing, GetBatchData, GetFullBatchData, NoAutomaticBatching,
     },
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
+    occlusion_culling::OcclusionCulling,
     render_asset::RenderAssets,
     render_phase::{
         BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem, PhaseItemExtraIndex, RenderCommand,
@@ -371,6 +372,8 @@ pub fn check_views_need_specialization(
         (
             Has<NormalPrepass>,
             Has<DepthPrepass>,
+            Has<DepthPrepassNoCopy>,
+            Has<OcclusionCulling>,
             Has<MotionVectorPrepass>,
             Has<DeferredPrepass>,
         ),
@@ -400,7 +403,14 @@ pub fn check_views_need_specialization(
         (tonemapping, dither),
         shadow_filter_method,
         ssao,
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
+        (
+            normal_prepass,
+            depth_prepass,
+            depth_prepass_no_copy,
+            occlusion_culling,
+            motion_vector_prepass,
+            deferred_prepass,
+        ),
         transmission,
         temporal_jitter,
         projection,
@@ -418,7 +428,7 @@ pub fn check_views_need_specialization(
             view_key |= MeshPipelineKey::NORMAL_PREPASS;
         }
 
-        if depth_prepass {
+        if depth_prepass && (!depth_prepass_no_copy || occlusion_culling) {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
         }
 
@@ -1266,6 +1276,23 @@ impl RenderMeshInstances {
             }
         }
     }
+
+    /// Removes the given flags from the CPU or GPU render mesh instance data
+    /// for the given mesh, returning `true` if any of the flags were present.
+    fn remove_mesh_instance_flags(
+        &mut self,
+        entity: MainEntity,
+        flags: RenderMeshInstanceFlags,
+    ) -> bool {
+        match *self {
+            RenderMeshInstances::CpuBuilding(ref mut instances) => {
+                instances.remove_mesh_instance_flags(entity, flags)
+            }
+            RenderMeshInstances::GpuBuilding(ref mut instances) => {
+                instances.remove_mesh_instance_flags(entity, flags)
+            }
+        }
+    }
 }
 
 impl RenderMeshInstancesCpu {
@@ -1289,6 +1316,23 @@ impl RenderMeshInstancesCpu {
         if let Some(instance) = self.get_mut(&entity) {
             instance.set_flags(instance.flags() | flags);
         }
+    }
+
+    /// Removes the given flags from the render mesh instance data for the given
+    /// mesh, returning `true` if any of the flags were present.
+    fn remove_mesh_instance_flags(
+        &mut self,
+        entity: MainEntity,
+        flags: RenderMeshInstanceFlags,
+    ) -> bool {
+        if let Some(instance) = self.get_mut(&entity) {
+            let old_flags = instance.flags();
+            if old_flags.intersects(flags) {
+                instance.set_flags(old_flags.difference(flags));
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1315,6 +1359,23 @@ impl RenderMeshInstancesGpu {
         if let Some(instance) = self.get_mut(&entity) {
             instance.set_flags(instance.flags() | flags);
         }
+    }
+
+    /// Removes the given flags from the render mesh instance data for the given
+    /// mesh, returning `true` if any of the flags were present.
+    fn remove_mesh_instance_flags(
+        &mut self,
+        entity: MainEntity,
+        flags: RenderMeshInstanceFlags,
+    ) -> bool {
+        if let Some(instance) = self.get_mut(&entity) {
+            let old_flags = instance.flags();
+            if old_flags.intersects(flags) {
+                instance.set_flags(old_flags.difference(flags));
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2070,27 +2131,74 @@ pub fn extract_meshes_for_gpu_building(
         );
     };
 
+    const PARALLEL_MESH_EXTRACTION_THRESHOLD: usize = 256;
+
     // Find all meshes that have changed, and record information needed to
     // construct the `MeshInputUniform` for them.
-    changed_meshes_query.par_iter().for_each_init(
-        || render_mesh_instance_queues.borrow_local_mut(),
-        |queue, query_row| {
+    // Fast-path small dirty sets serially to avoid waking `ComputeTaskPool`.
+    let has_potential_reextraction = !potential_reextraction_set.is_empty();
+    let mut needs_parallel = false;
+    {
+        let mut queue = render_mesh_instance_queues.borrow_local_mut();
+        let mut count = 0usize;
+        for query_row in changed_meshes_query.iter() {
+            if count >= PARALLEL_MESH_EXTRACTION_THRESHOLD {
+                needs_parallel = true;
+                break;
+            }
+            let entity = query_row.0;
             extract_mesh_for_gpu_building(
                 query_row,
                 &render_visibility_ranges,
                 render_mesh_instances,
-                queue,
+                &mut queue,
                 any_gpu_culling,
             );
 
             // If this entity was in the potential reextraction set, set the
             // appropriate bit.
-            if let Some(bit_index) = potential_reextraction_set.get_index_of(&query_row.0) {
+            if has_potential_reextraction
+                && let Some(bit_index) = potential_reextraction_set.get_index_of(&entity)
+            {
                 potential_reextraction_bitfield[bit_index / 64]
                     .fetch_or(1 << (bit_index % 64), Ordering::Relaxed);
             }
-        },
-    );
+            count += 1;
+        }
+        if needs_parallel {
+            queue.init(any_gpu_culling);
+            if has_potential_reextraction {
+                for word in potential_reextraction_bitfield.iter_mut() {
+                    *word.get_mut() = 0;
+                }
+            }
+        }
+    }
+
+    if needs_parallel {
+        changed_meshes_query.par_iter().for_each_init(
+            || render_mesh_instance_queues.borrow_local_mut(),
+            |queue, query_row| {
+                let entity = query_row.0;
+                extract_mesh_for_gpu_building(
+                    query_row,
+                    &render_visibility_ranges,
+                    render_mesh_instances,
+                    queue,
+                    any_gpu_culling,
+                );
+
+                // If this entity was in the potential reextraction set, set the
+                // appropriate bit.
+                if has_potential_reextraction
+                    && let Some(bit_index) = potential_reextraction_set.get_index_of(&entity)
+                {
+                    potential_reextraction_bitfield[bit_index / 64]
+                        .fetch_or(1 << (bit_index % 64), Ordering::Relaxed);
+                }
+            },
+        );
+    }
 
     // Add the entities in the potential reextraction set to the
     // `reextract_entities` list, unless we saw them in the query above.
@@ -2454,12 +2562,41 @@ pub fn set_mesh_motion_vector_flags(
     mut render_mesh_instances: ResMut<RenderMeshInstances>,
     skin_uniforms: Res<SkinUniforms>,
     morph_indices: Res<MorphIndices>,
+    mut dirty_specializations: Option<ResMut<DirtySpecializations>>,
 ) {
-    // Set `HAS_PREVIOUS_SKIN` if the mesh has skin weights from the previous
-    // frame.
-    for &entity in skin_uniforms.all_skins() {
+    // Set `HAS_PREVIOUS_SKIN` only for skins that already existed on the
+    // previous frame. Newly-added or reallocated skins have no valid joint
+    // matrices at their current slot in `prev_buffer` yet, so enabling
+    // `HAS_PREVIOUS_SKIN` on their first frame would cause a 1-frame motion
+    // vector spike.
+    for &entity in skin_uniforms.skins_with_previous() {
         render_mesh_instances
             .insert_mesh_instance_flags(entity, RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN);
+    }
+
+    // If a skin was reallocated without re-extracting its mesh instance flags,
+    // clear `HAS_PREVIOUS_SKIN` and trigger re-specialization.
+    for &entity in skin_uniforms.newly_added_skins() {
+        if render_mesh_instances
+            .remove_mesh_instance_flags(entity, RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN)
+            && let Some(ref mut dirty_specializations) = dirty_specializations
+        {
+            dirty_specializations.changed_renderables.insert(entity);
+        }
+    }
+
+    // When a skin transitions from its first frame (without `HAS_PREVIOUS_SKIN`)
+    // to its second frame (with `HAS_PREVIOUS_SKIN`), mark it dirty once so its
+    // prepass/material pipelines re-specialize with `HAS_PREVIOUS_SKIN`.
+    let newly_promoted = skin_uniforms.newly_promoted_previous_skins();
+    if !newly_promoted.is_empty()
+        && let Some(ref mut dirty_specializations) = dirty_specializations
+    {
+        for &entity in newly_promoted {
+            if skin_uniforms.has_previous_skin(entity) {
+                dirty_specializations.changed_renderables.insert(entity);
+            }
+        }
     }
 
     // Set `HAS_PREVIOUS_MORPH` if the mesh has morph targets from the previous
@@ -2535,6 +2672,168 @@ pub fn collect_meshes_for_gpu_building(
     // We're going to build up the added, removed, and layers-changed lists on
     // `RenderGpuCulledEntities`, so clear them out.
     render_gpu_culled_entities.prepare_for_new_frame();
+
+    const PARALLEL_MESH_COLLECTION_THRESHOLD: usize = 256;
+
+    let total_queued_items: usize = render_mesh_instance_queues
+        .iter_mut()
+        .map(|queue| match *queue {
+            RenderMeshInstanceGpuQueue::None => 0,
+            RenderMeshInstanceGpuQueue::CpuCulling {
+                ref changed,
+                ref removed,
+            } => changed.len() + removed.len(),
+            RenderMeshInstanceGpuQueue::GpuCulling {
+                ref changed_cpu_culling,
+                ref changed_gpu_culling,
+                ref removed,
+            } => changed_cpu_culling.len() + changed_gpu_culling.len() + removed.len(),
+        })
+        .sum();
+
+    if total_queued_items == 0 {
+        // Buffers can't be empty. Make sure there's something in the previous input buffer.
+        previous_input_buffer.ensure_nonempty();
+        return;
+    }
+
+    if total_queued_items < PARALLEL_MESH_COLLECTION_THRESHOLD {
+        let frame_count = *frame_count;
+
+        // Pass 1: prepare and apply changed/added meshes directly on this
+        // thread without allocating channels or waking `ComputeTaskPool`.
+        for queue in render_mesh_instance_queues.iter_mut() {
+            match *queue {
+                RenderMeshInstanceGpuQueue::None => {}
+
+                RenderMeshInstanceGpuQueue::CpuCulling {
+                    ref mut changed, ..
+                } => {
+                    for (entity, mesh_instance_builder) in changed.drain(..) {
+                        let Some(prepared) = mesh_instance_builder.prepare(
+                            entity,
+                            &mesh_allocator,
+                            &mesh_material_ids,
+                            &render_material_bindings,
+                            &render_lightmaps,
+                            &skin_uniforms,
+                            &morph_indices,
+                            frame_count,
+                        ) else {
+                            meshes_to_reextract_next_frame.insert(entity);
+                            continue;
+                        };
+                        apply_prepared_mesh_instance(
+                            entity,
+                            prepared,
+                            None,
+                            render_mesh_instances,
+                            current_input_buffer,
+                            previous_input_buffer,
+                            &mut mesh_culling_data_buffer,
+                            &mut render_gpu_culled_entities,
+                        );
+                    }
+                }
+
+                RenderMeshInstanceGpuQueue::GpuCulling {
+                    ref mut changed_cpu_culling,
+                    ref mut changed_gpu_culling,
+                    ..
+                } => {
+                    for (entity, mesh_instance_builder, mesh_culling_builder) in changed_cpu_culling
+                        .drain(..)
+                        .chain(changed_gpu_culling.drain(..))
+                    {
+                        let Some(mut prepared) = mesh_instance_builder.prepare(
+                            entity,
+                            &mesh_allocator,
+                            &mesh_material_ids,
+                            &render_material_bindings,
+                            &render_lightmaps,
+                            &skin_uniforms,
+                            &morph_indices,
+                            frame_count,
+                        ) else {
+                            meshes_to_reextract_next_frame.insert(entity);
+                            continue;
+                        };
+
+                        if let Some(render_mesh_instance) = render_mesh_instances.get(&entity)
+                            && prepared.render_layers == render_mesh_instance.render_layers
+                            && prepared
+                                .shared
+                                .flags
+                                .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
+                                == render_mesh_instance
+                                    .shared
+                                    .flags()
+                                    .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
+                        {
+                            prepared.shared.write_to_blob(&render_mesh_instance.shared);
+
+                            let current_uniform_index =
+                                render_mesh_instance.gpu_specific.current_uniform_index();
+
+                            let previous_world_from_local = current_input_buffer
+                                .get_unchecked(current_uniform_index)
+                                .world_from_local;
+                            let previous_input_index =
+                                previous_input_buffer.push(PreviousMeshInputUniform {
+                                    world_from_local: previous_world_from_local,
+                                });
+                            prepared.mesh_input_uniform.previous_input_index =
+                                previous_input_index;
+
+                            current_input_buffer
+                                .set(current_uniform_index, prepared.mesh_input_uniform);
+                            mesh_culling_data_buffer
+                                .set(current_uniform_index, mesh_culling_builder);
+                            continue;
+                        }
+
+                        apply_prepared_mesh_instance(
+                            entity,
+                            prepared,
+                            Some(mesh_culling_builder),
+                            render_mesh_instances,
+                            current_input_buffer,
+                            previous_input_buffer,
+                            &mut mesh_culling_data_buffer,
+                            &mut render_gpu_culled_entities,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pass 2: process removed meshes after all changed/added meshes,
+        // matching the parallel consumer order.
+        for queue in render_mesh_instance_queues.iter_mut() {
+            match *queue {
+                RenderMeshInstanceGpuQueue::None => {}
+                RenderMeshInstanceGpuQueue::CpuCulling {
+                    ref mut removed, ..
+                }
+                | RenderMeshInstanceGpuQueue::GpuCulling {
+                    ref mut removed, ..
+                } => {
+                    for entity in removed.drain(..) {
+                        remove_mesh_input_uniform(
+                            entity,
+                            &mut *render_mesh_instances,
+                            current_input_buffer,
+                        );
+                        render_gpu_culled_entities.remove(entity);
+                    }
+                }
+            }
+        }
+
+        // Buffers can't be empty. Make sure there's something in the previous input buffer.
+        previous_input_buffer.ensure_nonempty();
+        return;
+    }
 
     // Channels used by parallel workers to send data to the single consumer.
     let (prepared_tx, prepared_rx) = mpsc::channel();
@@ -2712,31 +3011,16 @@ pub fn collect_meshes_for_gpu_building(
 
     while let Ok(batch) = prepared_rx.recv() {
         let (entity, prepared, mesh_culling_builder) = batch;
-        let instance_data_index = prepared.update(
+        apply_prepared_mesh_instance(
             entity,
-            &mut *render_mesh_instances,
+            prepared,
+            mesh_culling_builder,
+            render_mesh_instances,
             current_input_buffer,
             previous_input_buffer,
+            &mut mesh_culling_data_buffer,
+            &mut render_gpu_culled_entities,
         );
-        if let Some(mesh_culling_data) = mesh_culling_builder {
-            mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
-        }
-        // If the instance is already visible, just update the layers.
-        // Otherwise, mark it as newly-added.
-        let (render_layers, no_cpu_culling) = match render_mesh_instances.get(&entity) {
-            None => (RenderLayers::default(), false),
-            Some(render_mesh_instance) => (
-                render_mesh_instance
-                    .render_layers
-                    .clone()
-                    .unwrap_or_default(),
-                render_mesh_instance
-                    .shared
-                    .flags()
-                    .contains(RenderMeshInstanceFlags::NO_CPU_CULLING),
-            ),
-        };
-        render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
     }
     while let Ok(batch) = removed_rx.recv() {
         let entity = batch;
@@ -2749,6 +3033,45 @@ pub fn collect_meshes_for_gpu_building(
     }
     // Buffers can't be empty. Make sure there's something in the previous input buffer.
     previous_input_buffer.ensure_nonempty();
+}
+
+/// Applies a prepared GPU mesh instance update to the instance map, GPU buffers,
+/// and GPU-culled entity tracking table.
+fn apply_prepared_mesh_instance(
+    entity: MainEntity,
+    prepared: RenderMeshInstanceGpuPrepared,
+    mesh_culling_builder: Option<MeshCullingData>,
+    render_mesh_instances: &mut RenderMeshInstancesGpu,
+    current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
+    previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
+    mesh_culling_data_buffer: &mut MeshCullingDataBuffer,
+    render_gpu_culled_entities: &mut RenderGpuCulledEntities,
+) {
+    let instance_data_index = prepared.update(
+        entity,
+        &mut *render_mesh_instances,
+        current_input_buffer,
+        previous_input_buffer,
+    );
+    if let Some(mesh_culling_data) = mesh_culling_builder {
+        mesh_culling_data.update(mesh_culling_data_buffer, instance_data_index);
+    }
+    // If the instance is already visible, just update the layers.
+    // Otherwise, mark it as newly-added.
+    let (render_layers, no_cpu_culling) = match render_mesh_instances.get(&entity) {
+        None => (RenderLayers::default(), false),
+        Some(render_mesh_instance) => (
+            render_mesh_instance
+                .render_layers
+                .clone()
+                .unwrap_or_default(),
+            render_mesh_instance
+                .shared
+                .flags()
+                .contains(RenderMeshInstanceFlags::NO_CPU_CULLING),
+        ),
+    };
+    render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
 }
 
 /// All data needed to construct a pipeline for rendering 3D meshes.

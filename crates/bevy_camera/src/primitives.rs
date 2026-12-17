@@ -58,6 +58,7 @@ impl MeshAabb for Mesh {
 /// [`CalculateBounds`]: crate::visibility::VisibilitySystems::CalculateBounds
 /// [`Mesh3d`]: bevy_mesh::Mesh
 #[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq)]
+#[component(summary_tick)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
 pub struct Aabb {
     pub center: Vec3A,

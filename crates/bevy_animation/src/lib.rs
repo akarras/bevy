@@ -471,10 +471,11 @@ impl AnimationClip {
     /// events that fire for the given target.
     pub(crate) fn is_relevant_to_target(&self, animation_target_id: AnimationTargetId) -> bool {
         self.curves_for_target(animation_target_id).is_some()
-            || self
-                .events
-                .get(&AnimationEventTarget::Node(animation_target_id))
-                .is_some_and(|events| !events.is_empty())
+            || (!self.events.is_empty()
+                && self
+                    .events
+                    .get(&AnimationEventTarget::Node(animation_target_id))
+                    .is_some_and(|events| !events.is_empty()))
     }
 }
 
@@ -1009,6 +1010,10 @@ fn trigger_untargeted_animation_events(
     players: Query<(Entity, &AnimationPlayer, &AnimationGraphHandle)>,
 ) {
     for (entity, player, graph_id) in &players {
+        if player.active_animations.is_empty() {
+            continue;
+        }
+
         // The graph might not have loaded yet. Safely bail.
         let Some(graph) = graphs.get(graph_id) else {
             return;
@@ -1054,29 +1059,31 @@ pub fn advance_animations(
     players
         .par_iter_mut()
         .for_each(|(mut player, graph_handle)| {
+            // Skip empty or fully paused players without triggering change detection.
+            if player.active_animations.is_empty() || player.all_paused() {
+                return;
+            }
+
             let Some(animation_graph) = animation_graphs.get(graph_handle) else {
                 return;
             };
 
-            // Tick animations, and schedule them.
-
-            let AnimationPlayer {
-                ref mut active_animations,
-                ..
-            } = *player;
-
-            for node_index in animation_graph.graph.node_indices() {
-                let node = &animation_graph[node_index];
-
-                if let Some(active_animation) = active_animations.get_mut(&node_index) {
-                    // Tick the animation if necessary.
-                    if !active_animation.paused
-                        && let AnimationNodeType::Clip(ref clip_handle) = node.node_type
-                        && let Some(clip) = animation_clips.get(clip_handle)
-                    {
-                        active_animation.update(delta_seconds, clip.duration);
-                    }
+            // Tick active animations directly instead of scanning every graph node.
+            let mut changed = false;
+            for (&node_index, active_animation) in
+                &mut player.bypass_change_detection().active_animations
+            {
+                if !active_animation.paused
+                    && let Some(node) = animation_graph.get(node_index)
+                    && let AnimationNodeType::Clip(ref clip_handle) = node.node_type
+                    && let Some(clip) = animation_clips.get(clip_handle)
+                {
+                    active_animation.update(delta_seconds, clip.duration);
+                    changed = true;
                 }
+            }
+            if changed {
+                player.set_changed();
             }
         });
 }
@@ -1125,6 +1132,11 @@ pub fn animate_targets(
                     return;
                 };
 
+            // Early-out before probing graph/subgraph tables when nothing is playing.
+            if animation_player.active_animations.is_empty() {
+                return;
+            }
+
             // The graph might not have loaded yet. Safely bail.
             let Some(animation_graph) = graphs.get(animation_graph_id) else {
                 return;
@@ -1149,11 +1161,15 @@ pub fn animate_targets(
             };
 
             // Determine which mask groups this animation target belongs to.
-            let target_mask = animation_graph
-                .mask_groups
-                .get(&target_id)
-                .cloned()
-                .unwrap_or_default();
+            let target_mask = if animation_graph.mask_groups.is_empty() {
+                0
+            } else {
+                animation_graph
+                    .mask_groups
+                    .get(&target_id)
+                    .copied()
+                    .unwrap_or_default()
+            };
 
             let mut evaluation_state = animation_evaluation_state.get_or_default().borrow_mut();
             let evaluation_state = &mut *evaluation_state;
@@ -1238,7 +1254,7 @@ pub fn animate_targets(
                             continue;
                         };
 
-                        if !active_animation.paused {
+                        if !active_animation.paused && !clip.events.is_empty() {
                             // Trigger all animation events that occurred this tick, if any.
                             if let Some(triggered_events) = TriggeredEvents::from_animation(
                                 AnimationEventTarget::Node(target_id),
@@ -1466,6 +1482,9 @@ impl<'a> TriggeredEvents<'a> {
         clip: &'a AnimationClip,
         active_animation: &ActiveAnimation,
     ) -> Option<Self> {
+        if clip.events.is_empty() {
+            return None;
+        }
         let events = clip.events.get(&target)?;
         let reverse = active_animation.is_playback_reversed();
         let is_finished = active_animation.is_finished();

@@ -19,8 +19,13 @@ const MIN_HISTORY_BLEND_RATE: f32 = 0.015; // Minimum blend rate allowed, to ens
 @group(0) @binding(6) var<uniform> uniforms: TaaUniforms;
 
 struct TaaUniforms {
+    /// The active main-pass viewport in normalized target-texture coordinates:
+    /// `(origin.x, origin.y, size.x, size.y) / physical_target_size`.
+    viewport_uv: vec4<f32>,
     /// The view's exposure divided by the exposure the history was stored at.
     history_exposure_correction: f32,
+    /// Non-zero when the active main-pass viewport changed since history was written.
+    reset_history: u32,
 }
 
 struct Output {
@@ -35,8 +40,10 @@ struct Output {
 // https://gpuopen.com/learn/optimized-reversible-tonemapper-for-resolve
 fn rcp(x: f32) -> f32 { return 1.0 / x; }
 fn max3(x: vec3<f32>) -> f32 { return max(x.r, max(x.g, x.b)); }
-fn tonemap(color: vec3<f32>) -> vec3<f32> { return color * rcp(max3(color) + 1.0); }
-fn reverse_tonemap(color: vec3<f32>) -> vec3<f32> { return color * rcp(1.0 - max3(color)); }
+fn tonemap(color: vec3<f32>) -> vec3<f32> { return color * rcp(max(max3(color), 0.0) + 1.0); }
+// Clamp denominator so HDR radiance >= 2048 (which rounds to 1.0 in f16 history)
+// never divides by zero and produces Inf/NaN in downstream f16 passes.
+fn reverse_tonemap(color: vec3<f32>) -> vec3<f32> { return color * rcp(max(1.0 - max3(color), 1.0 / 65504.0)); }
 // `tonemap(reverse_tonemap(color) * scale)` without the reverse tonemap's division by zero. The
 // saturate keeps filtered values that overshoot 1 finite.
 fn scale_tonemapped(color: vec3<f32>, scale: f32) -> vec3<f32> {
@@ -56,7 +63,13 @@ fn YCoCg_to_RGB(ycocg: vec3<f32>) -> vec3<f32> {
     let r = ycocg.x + ycocg.y - ycocg.z;
     let g = ycocg.x + ycocg.z;
     let b = ycocg.x - ycocg.y - ycocg.z;
-    return saturate(vec3(r, g, b));
+    // Preserve negative wide-gamut (Rec.2020) components instead of saturating to 0;
+    // under TONEMAP, cap the upper bound at 1.0 so YCoCg AABB corners cannot overshoot
+    // into f16 overflow during `reverse_tonemap`.
+@if(TONEMAP)
+    return min(vec3(r, g, b), vec3(1.0));
+@else
+    return vec3(r, g, b);
 }
 
 fn clip_towards_aabb_center(history_color: vec3<f32>, current_color: vec3<f32>, aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> vec3<f32> {
@@ -73,8 +86,8 @@ fn clip_towards_aabb_center(history_color: vec3<f32>, current_color: vec3<f32>, 
     }
 }
 
-fn sample_history(u: f32, v: f32) -> vec3<f32> {
-    return textureSample(history, linear_sampler, vec2(u, v)).rgb;
+fn sample_history(u: f32, v: f32, uv_min: vec2<f32>, uv_max: vec2<f32>) -> vec3<f32> {
+    return textureSample(history, linear_sampler, clamp(vec2(u, v), uv_min, uv_max)).rgb;
 }
 
 fn sample_view_target(uv: vec2<f32>) -> vec3<f32> {
@@ -88,9 +101,14 @@ fn sample_view_target(uv: vec2<f32>) -> vec3<f32> {
 fn taa(@location(0) uv: vec2<f32>) -> Output {
     let texture_size = vec2<f32>(textureDimensions(view_target));
     let texel_size = 1.0 / texture_size;
+    let viewport_origin = uniforms.viewport_uv.xy;
+    let viewport_scale = uniforms.viewport_uv.zw;
+    let uv_min = viewport_origin + 0.5 * texel_size;
+    let uv_max = max(viewport_origin + viewport_scale - 0.5 * texel_size, uv_min);
+    let tex_uv = clamp(viewport_origin + uv * viewport_scale, uv_min, uv_max);
 
     // Fetch the current sample
-    let original_color = textureSample(view_target, nearest_sampler, uv);
+    let original_color = textureSample(view_target, nearest_sampler, tex_uv);
     var current_color = original_color.rgb;
 @if(TONEMAP)
     current_color = tonemap(current_color);
@@ -100,14 +118,14 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     // Pick the closest motion_vector from 5 samples (reduces aliasing on the edges of moving entities)
     // https://advances.realtimerendering.com/s2014/index.html#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING, slide 27
     let offset = texel_size * 2.0;
-    let d_uv_tl = uv + vec2(-offset.x, offset.y);
-    let d_uv_tr = uv + vec2(offset.x, offset.y);
-    let d_uv_bl = uv + vec2(-offset.x, -offset.y);
-    let d_uv_br = uv + vec2(offset.x, -offset.y);
-    var closest_uv = uv;
+    let d_uv_tl = clamp(tex_uv + vec2(-offset.x, offset.y), uv_min, uv_max);
+    let d_uv_tr = clamp(tex_uv + vec2(offset.x, offset.y), uv_min, uv_max);
+    let d_uv_bl = clamp(tex_uv + vec2(-offset.x, -offset.y), uv_min, uv_max);
+    let d_uv_br = clamp(tex_uv + vec2(offset.x, -offset.y), uv_min, uv_max);
+    var closest_uv = tex_uv;
     let d_tl = textureSample(depth, nearest_sampler, d_uv_tl);
     let d_tr = textureSample(depth, nearest_sampler, d_uv_tr);
-    var closest_depth = textureSample(depth, nearest_sampler, uv);
+    var closest_depth = textureSample(depth, nearest_sampler, tex_uv);
     let d_bl = textureSample(depth, nearest_sampler, d_uv_bl);
     let d_br = textureSample(depth, nearest_sampler, d_uv_br);
     if d_tl > closest_depth {
@@ -132,7 +150,8 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     // Catmull-Rom filtering: https://gist.github.com/TheRealMJP/c83b8c0f46b63f3a88a5986f4fa982b1
     // Ignoring corners: https://www.activision.com/cdn/research/Dynamic_Temporal_Antialiasing_and_Upsampling_in_Call_of_Duty_v4.pdf#page=68
     // Technically we should renormalize the weights since we're skipping the corners, but it's basically the same result
-    let history_uv = uv - closest_motion_vector;
+    let history_viewport_uv = uv - closest_motion_vector;
+    let history_uv = viewport_origin + history_viewport_uv * viewport_scale;
     let sample_position = history_uv * texture_size;
     let texel_center = floor(sample_position - 0.5) + 0.5;
     let f = sample_position - texel_center;
@@ -144,11 +163,11 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     let texel_position_0 = (texel_center - 1.0) * texel_size;
     let texel_position_3 = (texel_center + 2.0) * texel_size;
     let texel_position_12 = (texel_center + (w2 / w12)) * texel_size;
-    var history_color = sample_history(texel_position_12.x, texel_position_0.y) * w12.x * w0.y;
-    history_color += sample_history(texel_position_0.x, texel_position_12.y) * w0.x * w12.y;
-    history_color += sample_history(texel_position_12.x, texel_position_12.y) * w12.x * w12.y;
-    history_color += sample_history(texel_position_3.x, texel_position_12.y) * w3.x * w12.y;
-    history_color += sample_history(texel_position_12.x, texel_position_3.y) * w12.x * w3.y;
+    var history_color = sample_history(texel_position_12.x, texel_position_0.y, uv_min, uv_max) * w12.x * w0.y;
+    history_color += sample_history(texel_position_0.x, texel_position_12.y, uv_min, uv_max) * w0.x * w12.y;
+    history_color += sample_history(texel_position_12.x, texel_position_12.y, uv_min, uv_max) * w12.x * w12.y;
+    history_color += sample_history(texel_position_3.x, texel_position_12.y, uv_min, uv_max) * w3.x * w12.y;
+    history_color += sample_history(texel_position_12.x, texel_position_3.y, uv_min, uv_max) * w12.x * w3.y;
 
     // Rescale the history to this frame's exposure before clipping it to the current
     // neighborhood. Without `TONEMAP`, TAA's input is already tonemapped and has no exposure to
@@ -159,15 +178,15 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     // Constrain past sample with 3x3 YCoCg variance clipping (reduces ghosting)
     // YCoCg: https://advances.realtimerendering.com/s2014/index.html#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING, slide 33
     // Variance clipping: https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf
-    let s_tl = sample_view_target(uv + vec2(-texel_size.x,  texel_size.y));
-    let s_tm = sample_view_target(uv + vec2( 0.0,           texel_size.y));
-    let s_tr = sample_view_target(uv + vec2( texel_size.x,  texel_size.y));
-    let s_ml = sample_view_target(uv + vec2(-texel_size.x,  0.0));
+    let s_tl = sample_view_target(clamp(tex_uv + vec2(-texel_size.x,  texel_size.y), uv_min, uv_max));
+    let s_tm = sample_view_target(clamp(tex_uv + vec2( 0.0,           texel_size.y), uv_min, uv_max));
+    let s_tr = sample_view_target(clamp(tex_uv + vec2( texel_size.x,  texel_size.y), uv_min, uv_max));
+    let s_ml = sample_view_target(clamp(tex_uv + vec2(-texel_size.x,  0.0),          uv_min, uv_max));
     let s_mm = RGB_to_YCoCg(current_color);
-    let s_mr = sample_view_target(uv + vec2( texel_size.x,  0.0));
-    let s_bl = sample_view_target(uv + vec2(-texel_size.x, -texel_size.y));
-    let s_bm = sample_view_target(uv + vec2( 0.0,          -texel_size.y));
-    let s_br = sample_view_target(uv + vec2( texel_size.x, -texel_size.y));
+    let s_mr = sample_view_target(clamp(tex_uv + vec2( texel_size.x,  0.0),          uv_min, uv_max));
+    let s_bl = sample_view_target(clamp(tex_uv + vec2(-texel_size.x, -texel_size.y), uv_min, uv_max));
+    let s_bm = sample_view_target(clamp(tex_uv + vec2( 0.0,          -texel_size.y), uv_min, uv_max));
+    let s_br = sample_view_target(clamp(tex_uv + vec2( texel_size.x, -texel_size.y), uv_min, uv_max));
     let moment_1 = s_tl + s_tm + s_tr + s_ml + s_mm + s_mr + s_bl + s_bm + s_br;
     let moment_2 = (s_tl * s_tl) + (s_tm * s_tm) + (s_tr * s_tr) + (s_ml * s_ml) + (s_mm * s_mm) + (s_mr * s_mr) + (s_bl * s_bl) + (s_bm * s_bm) + (s_br * s_br);
     let mean = moment_1 / 9.0;
@@ -178,8 +197,9 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     history_color = YCoCg_to_RGB(history_color);
 
     // How confident we are that the history is representative of the current frame
-    history_confidence = textureSample(history, nearest_sampler, uv).a;
-    let pixel_motion_vector = abs(closest_motion_vector) * texture_size;
+    history_confidence = textureSample(history, nearest_sampler, clamp(history_uv, uv_min, uv_max)).a;
+    let viewport_pixel_size = viewport_scale * texture_size;
+    let pixel_motion_vector = abs(closest_motion_vector) * viewport_pixel_size;
     if pixel_motion_vector.x < 0.01 && pixel_motion_vector.y < 0.01 {
         // Increment when pixels are not moving
         history_confidence += 10.0;
@@ -193,8 +213,8 @@ fn taa(@location(0) uv: vec2<f32>) -> Output {
     // https://hhoppe.com/supersample.pdf, section 4.1
     var current_color_factor = clamp(1.0 / history_confidence, MIN_HISTORY_BLEND_RATE, DEFAULT_HISTORY_BLEND_RATE);
 
-    // Reject history when motion vectors point off screen
-    if any(saturate(history_uv) != history_uv) {
+    // Reject history when motion vectors point off screen or the active viewport changed
+    if uniforms.reset_history != 0u || any(saturate(history_viewport_uv) != history_viewport_uv) {
         current_color_factor = 1.0;
         history_confidence = 1.0;
     }

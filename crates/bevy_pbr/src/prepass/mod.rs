@@ -218,6 +218,7 @@ pub fn update_previous_view_data(
 }
 
 #[derive(Component, PartialEq, Clone, Default)]
+#[component(summary_tick)]
 pub struct PreviousGlobalTransform(pub Affine3A);
 
 #[cfg(not(feature = "meshlet"))]
@@ -435,7 +436,7 @@ impl PrepassPipeline {
             && !self.depth_clip_control_supported;
         if is_depth_only_opaque_prepass(mesh_key)
             && !emulate_unclipped_depth
-            && !material_properties.prepass_reads_material()
+            && !material_properties.prepass_reads_material(mesh_key, emulate_unclipped_depth)
         {
             // The shaders for depth only opaque prepass don't need the material's bind group.
             // We set an empty layout and batch them by setting `material_bind_group_index` to `None` in batch set key.
@@ -620,19 +621,28 @@ impl PrepassPipeline {
             targets.clear();
         }
 
-        // The fragment shader is only used when the normal prepass or motion vectors prepass
-        // is enabled, the material uses alpha cutoff values and doesn't rely on the standard
-        // prepass shader, or we are emulating unclipped depth in the fragment shader.
-        let fragment_required = !targets.is_empty()
+        // A material-reading fragment shader is used when the normal/motion/deferred prepass
+        // is enabled, the material uses alpha cutoff values with a custom prepass fragment
+        // shader, or we are emulating unclipped depth in the fragment shader.
+        let material_fragment_required = !targets.is_empty()
             || emulate_unclipped_depth
             || (mesh_key.contains(MeshPipelineKey::MAY_DISCARD)
                 && material_properties
                     .get_shader(PrepassFragmentShader)
                     .is_some());
+        // Depth-only `VISIBILITY_RANGE_DITHER` also requires a fragment shader so LOD crossfades
+        // discard pixels without needing `MotionVectorPrepass`.
+        let fragment_required = material_fragment_required
+            || mesh_key.contains(MeshPipelineKey::VISIBILITY_RANGE_DITHER);
 
         let fragment = fragment_required.then(|| {
-            // Use the fragment shader from the material
-            let frag_shader_handle = if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
+            // Use the fragment shader from the material only when a material-reading fragment
+            // shader is actually required; depth-only opaque `VISIBILITY_RANGE_DITHER` uses the
+            // material-free default prepass shader so opaque meshes keep an empty material group
+            // and depth-only batching.
+            let frag_shader_handle = if !material_fragment_required {
+                self.default_prepass_shader.clone()
+            } else if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 match material_properties.get_shader(DeferredFragmentShader) {
                     Some(frag_shader_handle) => frag_shader_handle,
                     None => self.default_prepass_shader.clone(),
@@ -1021,6 +1031,10 @@ pub(crate) fn specialize_prepass_material_meshes(
     removals.clear();
     all_views.clear();
 
+    let depth_clip_control_supported = world
+        .resource::<PrepassPipeline>()
+        .depth_clip_control_supported;
+
     let this_run;
 
     {
@@ -1204,7 +1218,13 @@ pub(crate) fn specialize_prepass_material_meshes(
                     mesh_key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
                 }
 
-                if material.properties.prepass_reads_material() {
+                let emulate_unclipped_depth = mesh_key
+                    .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
+                    && !depth_clip_control_supported;
+                if material
+                    .properties
+                    .prepass_reads_material(mesh_key, emulate_unclipped_depth)
+                {
                     mesh_key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
                 }
 
@@ -1237,10 +1257,6 @@ pub(crate) fn specialize_prepass_material_meshes(
 
         pending_prepass_mesh_material_queues.expire_stale_views(&all_views);
     }
-
-    let depth_clip_control_supported = world
-        .resource::<PrepassPipeline>()
-        .depth_clip_control_supported;
 
     for item in work_items.drain(..) {
         let Some(prepass_specialize) = item.properties.prepass_specialize else {

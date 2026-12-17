@@ -25,7 +25,13 @@
 @group(0) @binding(11) var mip_11: texture_storage_2d<r32float, write>;
 @group(0) @binding(12) var mip_12: texture_storage_2d<r32float, write>;
 @group(0) @binding(13) var samplr: sampler;
-struct Constants { max_mip_level: u32 }
+struct Constants {
+    max_mip_level: u32,
+@if(!MESHLET)
+    _padding: u32,
+@if(!MESHLET)
+    viewport_size: vec2<u32>,
+}
 var<immediate> constants: Constants;
 
 // TODO:
@@ -314,33 +320,52 @@ fn reduce_load_mip_6(tex: vec2u) -> f32 {
 /// See the comments in `ViewDepthPyramid::downsample_depth` for more
 /// information.
 fn load_mip_0(x: u32, y: u32) -> f32 {
+    @if(MESHLET) {
     let actual_size = textureDimensions(mip_0).xy;
     let virtual_size = vec2<u32>(
         next_power_of_two(actual_size.x),
         next_power_of_two(actual_size.y)
     );
     let virtual_uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(virtual_size);
-    @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
     let virtual_st = virtual_uv * vec2<f32>(actual_size);
+    @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
     let visibility = load_mip_0_meshlet(virtual_st, 32u);
     return reduce_4(visibility);
-    } @elif(MESHLET) {
-    let virtual_st = virtual_uv * vec2<f32>(actual_size);
+    } @else {
     let visibility = load_mip_0_meshlet(virtual_st, 0u);
     return reduce_4(visibility);
-    } @elif(MULTISAMPLE) {
+    }
+    } @else {
+    let texture_size = textureDimensions(mip_0).xy;
+    let viewport_size = max(min(constants.viewport_size, texture_size), vec2<u32>(1u));
+    let virtual_size = vec2<u32>(
+        next_power_of_two(viewport_size.x),
+        next_power_of_two(viewport_size.y)
+    );
+    let virtual_uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(virtual_size);
+    let virtual_st = virtual_uv * vec2<f32>(viewport_size);
+    @if(MULTISAMPLE) {
     // Downsample the top level.
     // The top level is multisampled, so we need to loop over all the samples
     // and reduce them to 1.
-    let virtual_st = virtual_uv * vec2<f32>(actual_size);
-    var result = load_mip_0_single_sample(virtual_st, 0);
+    var result = load_mip_0_single_sample(virtual_st, viewport_size, 0);
     let sample_count = i32(textureNumSamples(mip_0));
     for (var sample = 1; sample < sample_count; sample += 1) {
-        result = min(result, load_mip_0_single_sample(virtual_st, sample));
+        result = min(result, load_mip_0_single_sample(virtual_st, viewport_size, sample));
     }
     return result;
     } @else {
-    return reduce_4(textureGather(mip_0, samplr, virtual_uv));
+    // Scale UV from active viewport space into full depth-texture space, clamping
+    // the texel coordinate to `viewport_size - 1` when a resolution override is
+    // active so `textureGather`'s 2x2 footprint never reads past the rendered sub-rect.
+    let clamped_st = select(
+        min(virtual_st, vec2<f32>(viewport_size - 1u)),
+        virtual_st,
+        viewport_size == texture_size,
+    );
+    let sample_uv = clamped_st / vec2<f32>(texture_size);
+    return reduce_4(textureGather(mip_0, samplr, sample_uv));
+    }
     }
 }
 
@@ -369,8 +394,8 @@ fn load_mip_0_meshlet(st: vec2<f32>, shift: u32) -> vec4<f32> {
 /// `st` should be in texels, not in the [0, 1] range like UVs. That is, `st` is
 /// `uv * textureDimensions(mip_0).xy`.
 @if(MULTISAMPLE)
-fn load_mip_0_single_sample(st: vec2<f32>, sample: i32) -> f32 {
-    let max_st = vec2<f32>(textureDimensions(mip_0) - 1u);
+fn load_mip_0_single_sample(st: vec2<f32>, viewport_size: vec2<u32>, sample: i32) -> f32 {
+    let max_st = vec2<f32>(viewport_size - 1u);
     let st0_f = floor(st - 0.5);
     let st0 = vec2<u32>(clamp(st0_f, vec2(0.0), max_st));
     let st1 = vec2<u32>(clamp(st0_f + 1.0, vec2(0.0), max_st));

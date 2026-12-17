@@ -1,5 +1,5 @@
 use crate::contrast_adaptive_sharpening::ViewCasPipeline;
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
     extract_component::{ComponentUniforms, DynamicUniformIndex},
@@ -16,21 +16,30 @@ use super::{CasPipeline, CasUniform};
 pub fn cas(
     view: ViewQuery<
         (
+            Entity,
             &ViewTarget,
             &ViewCasPipeline,
             &DynamicUniformIndex<CasUniform>,
         ),
         With<ExtractedView>,
     >,
+    pass_views: Query<(), (With<ViewCasPipeline>, With<ExtractedView>)>,
     sharpening_pipeline: Res<CasPipeline>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<CasUniform>>,
     mut ctx: RenderContext,
-    mut cached_bind_group: Local<Option<(BufferId, TextureViewId, BindGroup)>>,
+    mut cached_bind_groups: Local<EntityHashMap<(BufferId, TextureViewId, BindGroup)>>,
 ) {
-    let (target, pipeline, uniform_index) = view.into_inner();
+    let (view_entity, target, pipeline, uniform_index) = view.into_inner();
 
-    let uniforms_id = uniforms.buffer().unwrap().id();
+    // Drop the bind groups of views that no longer run the pass, so their main
+    // textures can be freed.
+    cached_bind_groups.retain(|entity, _| pass_views.contains(*entity));
+
+    let Some(uniforms_buffer) = uniforms.buffer() else {
+        return;
+    };
+    let uniforms_id = uniforms_buffer.id();
     let Some(uniforms_binding) = uniforms.binding() else {
         return;
     };
@@ -43,27 +52,25 @@ pub fn cas(
     let source = view_target.source;
     let destination = view_target.destination;
 
-    let bind_group = match &mut *cached_bind_group {
-        Some((buffer_id, texture_id, bind_group))
-            if source.id() == *texture_id && uniforms_id == *buffer_id =>
-        {
-            bind_group
-        }
-        cached => {
-            let bind_group = ctx.render_device().create_bind_group(
-                "cas_bind_group",
-                &pipeline_cache.get_bind_group_layout(&sharpening_pipeline.layout),
-                &BindGroupEntries::sequential((
-                    view_target.source,
-                    &sharpening_pipeline.sampler,
-                    uniforms_binding,
-                )),
-            );
+    let valid = cached_bind_groups
+        .get(&view_entity)
+        .is_some_and(|(buffer_id, texture_id, _)| {
+            source.id() == *texture_id && uniforms_id == *buffer_id
+        });
+    if !valid {
+        let bind_group = ctx.render_device().create_bind_group(
+            "cas_bind_group",
+            &pipeline_cache.get_bind_group_layout(&sharpening_pipeline.layout),
+            &BindGroupEntries::sequential((
+                view_target.source,
+                &sharpening_pipeline.sampler,
+                uniforms_binding,
+            )),
+        );
 
-            let (_, _, bind_group) = cached.insert((uniforms_id, source.id(), bind_group));
-            bind_group
-        }
-    };
+        cached_bind_groups.insert(view_entity, (uniforms_id, source.id(), bind_group));
+    }
+    let bind_group = &cached_bind_groups[&view_entity].2;
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("contrast_adaptive_sharpening"),

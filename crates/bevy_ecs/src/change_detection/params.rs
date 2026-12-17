@@ -486,7 +486,9 @@ impl<'w> ContiguousComponentTicksMut<'w> {
             *t = this_run;
         }
 
-        if let Some(summary_tick) = self.summary_tick {
+        if let Some(summary_tick) = self.summary_tick
+            && summary_tick.get() != this_run
+        {
             summary_tick.set(this_run);
         }
     }
@@ -1525,7 +1527,9 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
     fn set_changed(&mut self) {
         *self.ticks.changed = self.ticks.this_run;
         self.ticks.changed_by.assign(MaybeLocation::caller());
-        if let Some(summary_tick) = self.ticks.summary_tick {
+        if let Some(summary_tick) = self.ticks.summary_tick
+            && summary_tick.get() != self.ticks.this_run
+        {
             summary_tick.set(self.ticks.this_run);
         }
     }
@@ -1536,7 +1540,9 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
         *self.ticks.changed = self.ticks.this_run;
         *self.ticks.added = self.ticks.this_run;
         self.ticks.changed_by.assign(MaybeLocation::caller());
-        if let Some(summary_tick) = self.ticks.summary_tick {
+        if let Some(summary_tick) = self.ticks.summary_tick
+            && summary_tick.get() != self.ticks.this_run
+        {
             summary_tick.set(self.ticks.this_run);
         }
     }

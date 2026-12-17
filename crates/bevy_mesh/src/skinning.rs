@@ -12,6 +12,7 @@ use core::ops::Deref;
 use thiserror::Error;
 
 #[derive(Component, Debug, Default, Clone, Reflect, FromTemplate)]
+#[component(summary_tick)]
 #[reflect(Component, Default, Debug, Clone)]
 pub struct SkinnedMesh {
     pub inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,

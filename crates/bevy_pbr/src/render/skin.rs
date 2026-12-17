@@ -1,4 +1,7 @@
-use core::mem::{self, size_of};
+use core::{
+    mem::{self, size_of},
+    ops::Range,
+};
 
 use bevy_asset::{prelude::AssetChanged, Assets};
 use bevy_camera::visibility::ViewVisibility;
@@ -39,6 +42,10 @@ const MAX_TOTAL_JOINTS: u32 = 1024 * 1024 * 1024;
 /// we need to allocate 4 64-byte matrices at a time to satisfy alignment
 /// requirements.
 const JOINTS_PER_ALLOCATION_UNIT: u32 = (256 / size_of::<Mat4>()) as u32;
+
+/// Coalesce dirty joint ranges separated by at most this many matrices
+/// (4 matrices = 256 bytes) to reduce the number of GPU buffer writes.
+const DIRTY_RANGE_MERGE_GAP: usize = 4;
 
 /// The location of the first joint matrix in the skin uniform buffer.
 #[derive(Clone, Copy)]
@@ -93,6 +100,27 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    /// Joint index ranges in [`Self::current_staging_buffer`] dirtied during
+    /// this frame's [`extract_skins`].
+    current_dirty_ranges: Vec<Range<usize>>,
+    /// Joint index ranges dirtied during the previous frame's [`extract_skins`].
+    ///
+    /// Because [`Self::current_buffer`] and [`Self::prev_buffer`] swap each
+    /// frame in [`prepare_skins`], the buffer that becomes `current_buffer`
+    /// after the swap is two frames behind and must receive both the previous
+    /// frame's and the current frame's dirty updates.
+    prev_dirty_ranges: Vec<Range<usize>>,
+    /// Persistent scratch buffer used by [`prepare_skins`] to sort and coalesce
+    /// dirty joint ranges without per-frame allocations.
+    upload_ranges: Vec<Range<usize>>,
+    /// Skins added or reallocated during the current frame's [`extract_skins`].
+    ///
+    /// These skins do not yet have valid previous-frame joint matrices at their
+    /// current slot in [`Self::prev_buffer`].
+    newly_added_skins: Vec<MainEntity>,
+    /// Skins that transitioned from newly added on the previous frame to having
+    /// valid previous-frame joint matrices on the current frame.
+    newly_promoted_previous_skins: Vec<MainEntity>,
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -125,6 +153,11 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         allocator: Allocator::new(MAX_TOTAL_JOINTS),
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
+        current_dirty_ranges: vec![],
+        prev_dirty_ranges: vec![],
+        upload_ranges: vec![],
+        newly_added_skins: vec![],
+        newly_promoted_previous_skins: vec![],
     };
 
     commands.insert_resource(res);
@@ -149,14 +182,43 @@ impl SkinUniforms {
     pub fn all_skins(&self) -> impl Iterator<Item = &MainEntity> {
         self.skin_uniform_info.keys()
     }
+
+    /// Returns an iterator over skins that already existed at their current
+    /// buffer slot on the previous frame and therefore have valid data in
+    /// [`Self::prev_buffer`].
+    pub fn skins_with_previous(&self) -> impl Iterator<Item = &MainEntity> {
+        self.skin_uniform_info
+            .iter()
+            .filter_map(|(entity, info)| info.has_previous.then_some(entity))
+    }
+
+    /// Returns `true` if `skin` already existed at its current buffer slot on
+    /// the previous frame.
+    pub fn has_previous_skin(&self, skin: MainEntity) -> bool {
+        self.skin_uniform_info
+            .get(&skin)
+            .is_some_and(|info| info.has_previous)
+    }
+
+    /// Returns skins added or reallocated during this frame's extraction.
+    pub(crate) fn newly_added_skins(&self) -> &[MainEntity] {
+        &self.newly_added_skins
+    }
+
+    /// Returns skins that gained valid previous-frame joint data on this frame.
+    pub(crate) fn newly_promoted_previous_skins(&self) -> &[MainEntity] {
+        &self.newly_promoted_previous_skins
+    }
 }
 
 /// Allocation information about each skin.
 struct SkinUniformInfo {
     /// The allocation of the joints within the [`SkinUniforms::current_buffer`].
     allocation: Allocation,
-    /// The entities that comprise the joints.
-    joints: Vec<MainEntity>,
+    /// The number of joints in this skin.
+    joint_count: usize,
+    /// Whether this skin already existed at this slot on the previous frame.
+    has_previous: bool,
 }
 
 impl SkinUniformInfo {
@@ -181,6 +243,8 @@ pub fn prepare_skins(
     let uniform = uniform.into_inner();
 
     if uniform.current_staging_buffer.is_empty() {
+        uniform.current_dirty_ranges.clear();
+        uniform.prev_dirty_ranges.clear();
         return;
     }
 
@@ -224,23 +288,77 @@ pub fn prepare_skins(
         //
         // TODO: This is a bug - will cause motion blur to ignore joint movement
         // for one frame.
-        render_queue.write_buffer(
-            &uniform.prev_buffer,
-            0,
-            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
-        );
+        let full_bytes = bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]);
+        render_queue.write_buffer(&uniform.prev_buffer, 0, full_bytes);
+        render_queue.write_buffer(&uniform.current_buffer, 0, full_bytes);
+
+        // Both buffers now match `current_staging_buffer`, so no pending dirty
+        // ranges remain for the next frame.
+        uniform.current_dirty_ranges.clear();
+        uniform.prev_dirty_ranges.clear();
+        return;
     }
 
-    // Write the data from `uniform.current_staging_buffer` into
-    // `uniform.current_buffer`.
-    render_queue.write_buffer(
-        &uniform.current_buffer,
-        0,
-        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
-    );
+    // Upload only the union of previous-frame and current-frame dirty ranges
+    // into `uniform.current_buffer` (which holds two-frames-old data after the
+    // swap). `uniform.prev_buffer` already contains last frame's data on GPU.
+    let staging_len = uniform.current_staging_buffer.len();
+    uniform.upload_ranges.clear();
+    uniform
+        .upload_ranges
+        .extend(uniform.prev_dirty_ranges.iter().cloned());
+    uniform
+        .upload_ranges
+        .extend(uniform.current_dirty_ranges.iter().cloned());
 
-    // We don't need to write `uniform.prev_buffer` because we already wrote it
-    // last frame, and the data should still be on the GPU.
+    if !uniform.upload_ranges.is_empty() {
+        uniform.upload_ranges.sort_unstable_by_key(|r| r.start);
+
+        let mut merged_start = 0usize;
+        let mut merged_end = 0usize;
+        for range in &uniform.upload_ranges {
+            let start = range.start.min(staging_len);
+            let end = range.end.min(staging_len);
+            if start >= end {
+                continue;
+            }
+            if merged_start == merged_end {
+                merged_start = start;
+                merged_end = end;
+            } else if start <= merged_end.saturating_add(DIRTY_RANGE_MERGE_GAP) {
+                merged_end = merged_end.max(end);
+            } else {
+                let byte_offset = (merged_start * size_of::<Mat4>()) as u64;
+                render_queue.write_buffer(
+                    &uniform.current_buffer,
+                    byte_offset,
+                    bytemuck::must_cast_slice(
+                        &uniform.current_staging_buffer[merged_start..merged_end],
+                    ),
+                );
+                merged_start = start;
+                merged_end = end;
+            }
+        }
+        if merged_start < merged_end {
+            let byte_offset = (merged_start * size_of::<Mat4>()) as u64;
+            render_queue.write_buffer(
+                &uniform.current_buffer,
+                byte_offset,
+                bytemuck::must_cast_slice(
+                    &uniform.current_staging_buffer[merged_start..merged_end],
+                ),
+            );
+        }
+    }
+
+    // Carry this frame's dirty ranges into `prev_dirty_ranges` for next frame's
+    // buffer swap, and clear `current_dirty_ranges` for the next extraction.
+    mem::swap(
+        &mut uniform.prev_dirty_ranges,
+        &mut uniform.current_dirty_ranges,
+    );
+    uniform.current_dirty_ranges.clear();
 }
 
 // Notes on implementation:
@@ -289,6 +407,16 @@ pub fn extract_skins(
 ) {
     let skin_uniforms = skin_uniforms.into_inner();
 
+    // Skins added on the previous frame now have valid joint matrices in
+    // `prev_buffer` (after this frame's swap in `prepare_skins`).
+    skin_uniforms.newly_promoted_previous_skins.clear();
+    for entity in skin_uniforms.newly_added_skins.drain(..) {
+        if let Some(info) = skin_uniforms.skin_uniform_info.get_mut(&entity) {
+            info.has_previous = true;
+            skin_uniforms.newly_promoted_previous_skins.push(entity);
+        }
+    }
+
     // Find skins that have become visible or invisible on this frame. Allocate,
     // reallocate, or free space for them as necessary.
     add_or_delete_skins(
@@ -298,26 +426,43 @@ pub fn extract_skins(
         &joints,
     );
 
-    // Extract the transforms for all joints from the scene, and write them into
-    // the staging buffer at the appropriate spot.
-    for (skin_entity, skin) in &skinned_meshes {
-        extract_joints_for_skin(
-            skin_entity.into(),
-            skin,
-            skin_uniforms,
-            &changed_skinned_meshes,
-            &skinned_mesh_inverse_bindposes,
-            &changed_transforms,
-        );
-    }
-
-    // Delete skins that became invisible.
+    // Delete skins whose `SkinnedMesh` component was removed.
     for skinned_mesh_entity in removed_skinned_meshes_query.read() {
         // Only remove a skin if we didn't pick it up in `add_or_delete_skins`.
         // It's possible that a necessary component was removed and re-added in
         // the same frame.
         if !changed_skinned_meshes.contains(skinned_mesh_entity) {
             remove_skin(skin_uniforms, skinned_mesh_entity.into());
+        }
+    }
+
+    // Extract changed joint transforms only for active (visible) skins.
+    // If no `GlobalTransform` changed anywhere in the world, skip joint reads.
+    if !skin_uniforms.skin_uniform_info.is_empty() && !changed_transforms.is_empty() {
+        let SkinUniforms {
+            ref mut current_staging_buffer,
+            ref skin_uniform_info,
+            ref mut current_dirty_ranges,
+            ..
+        } = *skin_uniforms;
+
+        for (&skin_entity, info) in skin_uniform_info {
+            // If we initialized the skin this frame, `add_skin` already populated
+            // all its joints.
+            if !info.has_previous {
+                continue;
+            }
+            let Ok((_, skin)) = skinned_meshes.get(*skin_entity) else {
+                continue;
+            };
+            extract_joints_for_skin(
+                skin,
+                info,
+                current_staging_buffer,
+                current_dirty_ranges,
+                &skinned_mesh_inverse_bindposes,
+                &changed_transforms,
+            );
         }
     }
 }
@@ -362,38 +507,25 @@ fn add_or_delete_skins(
     }
 }
 
-/// Extracts all joints for a single skin and writes their transforms into the
-/// CPU staging buffer.
+/// Extracts all changed joints for a single active skin and writes their
+/// transforms into the CPU staging buffer, recording dirty joint ranges.
 fn extract_joints_for_skin(
-    skin_entity: MainEntity,
     skin: &SkinnedMesh,
-    skin_uniforms: &mut SkinUniforms,
-    changed_skinned_meshes: &Query<
-        (Entity, &ViewVisibility, &SkinnedMesh),
-        Or<(
-            Changed<ViewVisibility>,
-            Changed<SkinnedMesh>,
-            AssetChanged<SkinnedMesh>,
-        )>,
-    >,
+    skin_uniform_info: &SkinUniformInfo,
+    current_staging_buffer: &mut [Mat4],
+    current_dirty_ranges: &mut Vec<Range<usize>>,
     skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
     changed_transforms: &Query<(Entity, &GlobalTransform), Changed<GlobalTransform>>,
 ) {
-    // If we initialized the skin this frame, we already populated all
-    // the joints, so there's no need to populate them again.
-    if changed_skinned_meshes.contains(*skin_entity) {
-        return;
-    }
-
-    // Fetch information about the skin.
-    let Some(skin_uniform_info) = skin_uniforms.skin_uniform_info.get(&skin_entity) else {
-        return;
-    };
     let Some(skinned_mesh_inverse_bindposes) =
         skinned_mesh_inverse_bindposes.get(&skin.inverse_bindposes)
     else {
         return;
     };
+
+    let offset = skin_uniform_info.offset() as usize;
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
 
     // Calculate and write in the new joint matrices, if they changed this frame.
     for (joint_index, (&joint, skinned_mesh_inverse_bindpose)) in skin
@@ -407,9 +539,28 @@ fn extract_joints_for_skin(
             continue;
         };
 
+        let buffer_index = offset + joint_index;
         let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
+        current_staging_buffer[buffer_index] = joint_matrix;
+
+        match run_start {
+            Some(_) if buffer_index == run_end => {
+                run_end = buffer_index + 1;
+            }
+            Some(start) => {
+                current_dirty_ranges.push(start..run_end);
+                run_start = Some(buffer_index);
+                run_end = buffer_index + 1;
+            }
+            None => {
+                run_start = Some(buffer_index);
+                run_end = buffer_index + 1;
+            }
+        }
+    }
+
+    if let Some(start) = run_start {
+        current_dirty_ranges.push(start..run_end);
     }
 }
 
@@ -421,17 +572,15 @@ fn add_skin(
     skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
     joints: &Query<&GlobalTransform>,
 ) {
+    let joint_count = skinned_mesh.joints.len();
+
     // Allocate space for the joints.
     let Some(allocation) = skin_uniforms.allocator.allocate(
-        skinned_mesh
-            .joints
-            .len()
-            .div_ceil(JOINTS_PER_ALLOCATION_UNIT as usize) as u32,
+        joint_count.div_ceil(JOINTS_PER_ALLOCATION_UNIT as usize) as u32,
     ) else {
         error!(
             "Out of space for skin: {:?}. Tried to allocate space for {:?} joints.",
-            skinned_mesh_entity,
-            skinned_mesh.joints.len()
+            skinned_mesh_entity, joint_count
         );
         return;
     };
@@ -439,12 +588,28 @@ fn add_skin(
     // Store that allocation.
     let skin_uniform_info = SkinUniformInfo {
         allocation,
-        joints: skinned_mesh
-            .joints
-            .iter()
-            .map(|entity| MainEntity::from(*entity))
-            .collect(),
+        joint_count,
+        has_previous: false,
     };
+
+    let offset = skin_uniform_info.offset() as usize;
+    if joint_count > 0 {
+        let required_len = offset + joint_count;
+        let old_len = skin_uniforms.current_staging_buffer.len();
+        if old_len < required_len {
+            skin_uniforms
+                .current_staging_buffer
+                .resize(required_len, Mat4::IDENTITY);
+            let dirty_start = old_len.min(offset);
+            skin_uniforms
+                .current_dirty_ranges
+                .push(dirty_start..required_len);
+        } else {
+            skin_uniforms
+                .current_dirty_ranges
+                .push(offset..required_len);
+        }
+    }
 
     let skinned_mesh_inverse_bindposes =
         skinned_mesh_inverse_bindposes.get(&skinned_mesh.inverse_bindposes);
@@ -462,23 +627,16 @@ fn add_skin(
             _ => Mat4::IDENTITY,
         };
 
-        // Write in the new joint matrix, growing the staging buffer if
-        // necessary.
-        let buffer_index = skin_uniform_info.offset() as usize + joint_index;
-        if skin_uniforms.current_staging_buffer.len() < buffer_index + 1 {
-            skin_uniforms
-                .current_staging_buffer
-                .resize(buffer_index + 1, Mat4::IDENTITY);
-        }
-        skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
+        skin_uniforms.current_staging_buffer[offset + joint_index] = joint_matrix;
     }
 
     // Record the number of joints.
-    skin_uniforms.total_joints += skinned_mesh.joints.len();
+    skin_uniforms.total_joints += joint_count;
 
     skin_uniforms
         .skin_uniform_info
         .insert(skinned_mesh_entity, skin_uniform_info);
+    skin_uniforms.newly_added_skins.push(skinned_mesh_entity);
 }
 
 /// Deallocates a skin and removes it from the [`SkinUniforms`].
@@ -494,7 +652,7 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
         .free(old_skin_uniform_info.allocation);
 
     // Update the total number of joints.
-    skin_uniforms.total_joints -= old_skin_uniform_info.joints.len();
+    skin_uniforms.total_joints -= old_skin_uniform_info.joint_count;
 }
 
 // NOTE: The skinned joints uniform buffer has to be bound at a dynamic offset per

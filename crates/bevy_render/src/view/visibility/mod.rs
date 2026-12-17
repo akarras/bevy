@@ -106,6 +106,13 @@ pub struct RenderVisibleEntitiesClass {
     /// A sorted list of all entities that were visible last frame and became
     /// invisible this frame, including those that were despawned this frame.
     pub removed_entities: Vec<(Entity, MainEntity)>,
+
+    /// Persistent scratch buffer holding the previous frame's
+    /// `entities_cpu_culling` allocation so [`Self::update_cpu_culled_entities`]
+    /// can swap buffers instead of reallocating every frame.
+    #[doc(hidden)]
+    #[reflect(ignore, clone)]
+    pub prev_entities_cpu_culling: Vec<(Entity, MainEntity)>,
 }
 
 /// The entities that the CPU has determined are visible from a single view or
@@ -199,12 +206,18 @@ impl RenderVisibleEntitiesClass {
         #[cfg(feature = "trace")]
         let _update_from = info_span!("update_from", name = "update_from").entered();
 
-        let old_entities_cpu_culling = mem::take(&mut self.entities_cpu_culling);
+        mem::swap(
+            &mut self.entities_cpu_culling,
+            &mut self.prev_entities_cpu_culling,
+        );
+        self.entities_cpu_culling.clear();
+        self.entities_cpu_culling
+            .reserve(visible_mesh_entities_cpu_culling.len());
 
         // March over the old and new visible CPU culling entity lists in
         // lockstep, diffing as we go to determine the added and removed
         // entities. The lists must be sorted.
-        let mut old_entity_cpu_culling_iter = old_entities_cpu_culling.iter().peekable();
+        let mut old_entity_cpu_culling_iter = self.prev_entities_cpu_culling.iter().peekable();
         {
             #[cfg(feature = "trace")]
             let _old_entity_cpu_culling_span =
@@ -249,6 +262,8 @@ impl RenderVisibleEntitiesClass {
             self.removed_entities
                 .extend(old_entity_cpu_culling_iter.copied());
         }
+
+        self.prev_entities_cpu_culling.clear();
     }
 
     /// Returns the list of newly-added entities.
@@ -413,10 +428,15 @@ fn collect_visible_cpu_culled_entities_for_subview(
         };
 
         // Make sure the entity list is sorted, as this is a requirement for
-        // [`RenderVisibleEntitiesClass::update_from_cpu`].
-        render_view_entities
+        // [`RenderVisibleEntitiesClass::update_cpu_culled_entities`].
+        if !render_view_entities
             .entities
-            .sort_unstable_by_key(|(_, main_entity)| *main_entity);
+            .is_sorted_by_key(|(_, main_entity)| *main_entity)
+        {
+            render_view_entities
+                .entities
+                .sort_unstable_by_key(|(_, main_entity)| *main_entity);
+        }
 
         entities.update_cpu_culled_entities(&render_view_entities.entities);
     }

@@ -98,6 +98,7 @@ impl AsAssetId for Mesh2d {
 #[derive(
     Component, FromTemplate, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From,
 )]
+#[component(summary_tick)]
 #[reflect(Component, Default, Clone, PartialEq)]
 #[require(Transform)]
 pub struct Mesh3d(pub Handle<Mesh>);
@@ -201,6 +202,7 @@ pub fn mark_3d_meshes_as_changed_if_their_assets_changed(
 /// your mesh and cases in which you attempted to store multiple components
 /// backed by `GpuComponentArrayBuffer`s on the same mesh.
 #[derive(Component, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq)]
+#[component(summary_tick)]
 #[reflect(Component, Default, Clone, PartialEq)]
 pub struct MeshTag {
     /// The value made available to the shader.

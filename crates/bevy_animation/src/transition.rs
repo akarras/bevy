@@ -117,14 +117,28 @@ pub fn advance_transitions(
     // is divided between all the other layers, eventually culminating in the
     // currently-playing animation receiving whatever's left. This results in a
     // nicely normalized weight.
+    let delta_secs = time.delta_secs();
     for (mut animation_transitions, mut player) in query.iter_mut() {
+        // Avoid mut-dereferencing empty `AnimationTransitions` and idle
+        // `AnimationPlayer`s when no transitions are active.
+        if animation_transitions.transitions.is_empty() {
+            if let Some(main_animation_index) = animation_transitions.main_animation
+                && let Some(animation) = player.animation(main_animation_index)
+                && animation.weight != 1.0
+                && let Some(animation) = player.animation_mut(main_animation_index)
+            {
+                animation.weight = 1.0;
+            }
+            continue;
+        }
+
         let mut remaining_weight = 1.0;
 
-        for transition in &mut animation_transitions.transitions.iter_mut().rev() {
+        for transition in animation_transitions.transitions.iter_mut().rev() {
             // Decrease weight.
             transition.current_weight = (transition.current_weight
-                - transition.weight_decline_per_sec * time.delta_secs())
-            .max(0.0);
+                - transition.weight_decline_per_sec * delta_secs)
+                .max(0.0);
 
             // Update weight.
             let Some(ref mut animation) = player.animation_mut(transition.animation) else {
@@ -148,6 +162,16 @@ pub fn expire_completed_transitions(
     mut query: Query<(&mut AnimationTransitions, &mut AnimationPlayer)>,
 ) {
     for (mut animation_transitions, mut player) in query.iter_mut() {
+        // Avoid mut-dereferencing when no transition is ready to expire.
+        if animation_transitions.transitions.is_empty()
+            || !animation_transitions
+                .transitions
+                .iter()
+                .any(|transition| transition.current_weight <= 0.0)
+        {
+            continue;
+        }
+
         animation_transitions.transitions.retain(|transition| {
             let expire = transition.current_weight <= 0.0;
             if expire {

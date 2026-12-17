@@ -100,7 +100,10 @@ use bevy_curve::{
     cores::{UnevenCore, UnevenCoreError},
     Curve, Interval,
 };
-use bevy_ecs::component::{Component, Mutable};
+use bevy_ecs::{
+    change_detection::DetectChangesMut,
+    component::{Component, Mutable},
+};
 use bevy_platform::hash::Hashed;
 use bevy_reflect::{FromReflect, Reflect, Reflectable, TypeInfo, Typed};
 use downcast_rs::{impl_downcast, Downcast};
@@ -197,6 +200,17 @@ pub trait AnimatableProperty: Send + Sync + 'static {
         entity: &'a mut AnimationEntityMut,
     ) -> Result<&'a mut Self::Property, AnimationEvaluationError>;
 
+    /// Sets the property on the given `entity` to `value`, skipping change
+    /// detection when the property value is unchanged.
+    fn set(
+        &self,
+        entity: &mut AnimationEntityMut,
+        value: Self::Property,
+    ) -> Result<(), AnimationEvaluationError> {
+        *self.get_mut(entity)? = value;
+        Ok(())
+    }
+
     /// The [`EvaluatorId`] used to look up the [`AnimationCurveEvaluator`] for this [`AnimatableProperty`].
     /// For a given animated property, this ID should always be the same to allow things like animation blending to occur.
     fn evaluator_id(&self) -> EvaluatorId<'_>;
@@ -234,6 +248,23 @@ where
             .get_mut::<C>()
             .ok_or_else(|| AnimationEvaluationError::ComponentNotPresent(TypeId::of::<C>()))?;
         Ok((self.func)(c.into_inner()))
+    }
+
+    fn set(
+        &self,
+        entity: &mut AnimationEntityMut,
+        value: A,
+    ) -> Result<(), AnimationEvaluationError> {
+        let mut c = entity
+            .get_mut::<C>()
+            .ok_or_else(|| AnimationEvaluationError::ComponentNotPresent(TypeId::of::<C>()))?;
+        let field = (self.func)(c.bypass_change_detection());
+        if animatable_approx_eq(field, &value) == Some(true) {
+            return Ok(());
+        }
+        *field = value;
+        c.set_changed();
+        Ok(())
     }
 
     fn evaluator_id(&self) -> EvaluatorId<'_> {
@@ -414,15 +445,14 @@ impl<A: Animatable> AnimationCurveEvaluator for AnimatableCurveEvaluator<A> {
     }
 
     fn commit(&mut self, mut entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
-        let property = self.property.get_mut(&mut entity)?;
-        *property = self
+        let value = self
             .evaluator
             .stack
             .pop()
             .ok_or_else(inconsistent::<AnimatableCurveEvaluator<A>>)?
             .value;
         self.evaluator.stack.clear();
-        Ok(())
+        self.property.set(&mut entity, value)
     }
 }
 
@@ -759,6 +789,83 @@ where
             core: UnevenCore::new(keyframes)?,
         })
     }
+}
+
+const ANIMATION_COMMIT_EPSILON: f32 = 1e-6;
+
+/// Compares two animatable property values for approximate equality (within
+/// `1e-6` for floating-point transform/math types) so unchanged animated fields
+/// do not trigger ECS change detection.
+#[inline]
+fn animatable_approx_eq<A: 'static>(current: &A, next: &A) -> Option<bool> {
+    use bevy_math::{ops, Quat, Vec2, Vec3, Vec3A, Vec4};
+    use bevy_transform::components::Transform;
+
+    let type_id = TypeId::of::<A>();
+    if type_id == TypeId::of::<Vec3>() {
+        let current = (current as &dyn Any).downcast_ref::<Vec3>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Vec3>().unwrap();
+        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+    }
+    if type_id == TypeId::of::<Quat>() {
+        let current = (current as &dyn Any).downcast_ref::<Quat>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Quat>().unwrap();
+        let neg_next = Quat::from_xyzw(-next.x, -next.y, -next.z, -next.w);
+        return Some(
+            current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON)
+                || current.abs_diff_eq(neg_next, ANIMATION_COMMIT_EPSILON),
+        );
+    }
+    if type_id == TypeId::of::<Transform>() {
+        let current = (current as &dyn Any).downcast_ref::<Transform>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Transform>().unwrap();
+        let neg_rot = Quat::from_xyzw(
+            -next.rotation.x,
+            -next.rotation.y,
+            -next.rotation.z,
+            -next.rotation.w,
+        );
+        return Some(
+            current
+                .translation
+                .abs_diff_eq(next.translation, ANIMATION_COMMIT_EPSILON)
+                && (current
+                    .rotation
+                    .abs_diff_eq(next.rotation, ANIMATION_COMMIT_EPSILON)
+                    || current
+                        .rotation
+                        .abs_diff_eq(neg_rot, ANIMATION_COMMIT_EPSILON))
+                && current
+                    .scale
+                    .abs_diff_eq(next.scale, ANIMATION_COMMIT_EPSILON),
+        );
+    }
+    if type_id == TypeId::of::<f32>() {
+        let current = (current as &dyn Any).downcast_ref::<f32>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<f32>().unwrap();
+        return Some(ops::abs(*current - *next) <= ANIMATION_COMMIT_EPSILON);
+    }
+    if type_id == TypeId::of::<Vec2>() {
+        let current = (current as &dyn Any).downcast_ref::<Vec2>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Vec2>().unwrap();
+        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+    }
+    if type_id == TypeId::of::<Vec3A>() {
+        let current = (current as &dyn Any).downcast_ref::<Vec3A>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Vec3A>().unwrap();
+        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+    }
+    if type_id == TypeId::of::<Vec4>() {
+        let current = (current as &dyn Any).downcast_ref::<Vec4>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<Vec4>().unwrap();
+        return Some(current.abs_diff_eq(*next, ANIMATION_COMMIT_EPSILON));
+    }
+    if type_id == TypeId::of::<bool>() {
+        let current = (current as &dyn Any).downcast_ref::<bool>().unwrap();
+        let next = (next as &dyn Any).downcast_ref::<bool>().unwrap();
+        return Some(current == next);
+    }
+    None
 }
 
 fn inconsistent<P>() -> AnimationEvaluationError

@@ -2743,19 +2743,36 @@ pub fn write_batched_instance_buffers<GFBD>(
 
     let bin_unpacking_buffers = &mut *bin_unpacking_buffers;
 
-    ComputeTaskPool::get().scope(|scope| {
-        scope.spawn(async {
-            #[cfg(feature = "trace")]
-            let _span = bevy_log::info_span!("write_current_input_buffers").entered();
-            current_input_buffer
-                .buffer
-                .write_buffers(render_device, render_queue);
-        });
-        scope.spawn(async {
-            #[cfg(feature = "trace")]
-            let _span = bevy_log::info_span!("write_previous_input_buffers").entered();
-            previous_input_buffer.write_buffer(render_device, render_queue);
-        });
+    let mut buffer_task_count = 4usize;
+    let mut work_item_count = previous_input_buffer.atomic_len.load(Ordering::Relaxed) as usize
+        + bin_unpacking_buffers.bin_unpacking_metadata.len()
+        + bin_unpacking_buffers.uniform_allocation_metadata.len();
+    for phase_buffers in phase_instance_buffers.values() {
+        buffer_task_count += 1 + phase_buffers.work_item_buffers.len();
+        work_item_count += phase_buffers.late_indexed_indirect_parameters_buffer.len()
+            + phase_buffers
+                .late_non_indexed_indirect_parameters_buffer
+                .len();
+        for work_item_buffers in phase_buffers.work_item_buffers.values() {
+            work_item_count += match *work_item_buffers {
+                PreprocessWorkItemBuffers::Direct(ref buffer_vec) => buffer_vec.len(),
+                PreprocessWorkItemBuffers::Indirect {
+                    ref indexed,
+                    ref non_indexed,
+                    ..
+                } => indexed.len() + non_indexed.len(),
+            };
+        }
+    }
+
+    if ComputeTaskPool::get().thread_num() <= 1
+        || buffer_task_count <= 8
+        || work_item_count < 256
+    {
+        current_input_buffer
+            .buffer
+            .write_buffers(render_device, render_queue);
+        previous_input_buffer.write_buffer(render_device, render_queue);
 
         for phase_instance_buffers in phase_instance_buffers.values_mut() {
             let UntypedPhaseBatchedInstanceBuffers {
@@ -2765,62 +2782,79 @@ pub fn write_batched_instance_buffers<GFBD>(
                 ref mut late_non_indexed_indirect_parameters_buffer,
             } = *phase_instance_buffers;
 
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("write_phase_instance_buffers").entered();
-                data_buffer.write_buffer(render_device);
-                late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
-                late_non_indexed_indirect_parameters_buffer
-                    .write_buffer(render_device, render_queue);
-            });
+            data_buffer.write_buffer(render_device);
+            late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+            late_non_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
 
             for phase_work_item_buffers in work_item_buffers.values_mut() {
-                scope.spawn(async {
-                    #[cfg(feature = "trace")]
-                    let _span = bevy_log::info_span!("write_work_item_buffers").entered();
-                    match *phase_work_item_buffers {
-                        PreprocessWorkItemBuffers::Direct(ref mut buffer_vec) => {
-                            buffer_vec.write_buffer(render_device, render_queue);
-                        }
-                        PreprocessWorkItemBuffers::Indirect {
-                            ref mut indexed,
-                            ref mut non_indexed,
-                            ref mut gpu_occlusion_culling,
-                        } => {
-                            indexed.write_buffer(render_device, render_queue);
-                            non_indexed.write_buffer(render_device, render_queue);
-
-                            if let Some(GpuOcclusionCullingWorkItemBuffers {
-                                ref mut late_indexed,
-                                ref mut late_non_indexed,
-                                late_indirect_parameters_indexed_offset: _,
-                                late_indirect_parameters_non_indexed_offset: _,
-                            }) = *gpu_occlusion_culling
-                            {
-                                if !late_indexed.is_empty() {
-                                    late_indexed.write_buffer(render_device);
-                                }
-                                if !late_non_indexed.is_empty() {
-                                    late_non_indexed.write_buffer(render_device);
-                                }
-                            }
-                        }
-                    }
-                });
+                write_work_item_buffers(phase_work_item_buffers, render_device, render_queue);
             }
         }
 
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .bin_unpacking_metadata
-                .write_buffer(render_device, render_queue);
+        bin_unpacking_buffers
+            .bin_unpacking_metadata
+            .write_buffer(render_device, render_queue);
+        bin_unpacking_buffers
+            .uniform_allocation_metadata
+            .write_buffer(render_device, render_queue);
+    } else {
+        ComputeTaskPool::get().scope(|scope| {
+            scope.spawn(async {
+                #[cfg(feature = "trace")]
+                let _span = bevy_log::info_span!("write_current_input_buffers").entered();
+                current_input_buffer
+                    .buffer
+                    .write_buffers(render_device, render_queue);
+            });
+            scope.spawn(async {
+                #[cfg(feature = "trace")]
+                let _span = bevy_log::info_span!("write_previous_input_buffers").entered();
+                previous_input_buffer.write_buffer(render_device, render_queue);
+            });
+
+            for phase_instance_buffers in phase_instance_buffers.values_mut() {
+                let UntypedPhaseBatchedInstanceBuffers {
+                    ref mut data_buffer,
+                    ref mut work_item_buffers,
+                    ref mut late_indexed_indirect_parameters_buffer,
+                    ref mut late_non_indexed_indirect_parameters_buffer,
+                } = *phase_instance_buffers;
+
+                scope.spawn(async {
+                    #[cfg(feature = "trace")]
+                    let _span = bevy_log::info_span!("write_phase_instance_buffers").entered();
+                    data_buffer.write_buffer(render_device);
+                    late_indexed_indirect_parameters_buffer
+                        .write_buffer(render_device, render_queue);
+                    late_non_indexed_indirect_parameters_buffer
+                        .write_buffer(render_device, render_queue);
+                });
+
+                for phase_work_item_buffers in work_item_buffers.values_mut() {
+                    scope.spawn(async {
+                        #[cfg(feature = "trace")]
+                        let _span = bevy_log::info_span!("write_work_item_buffers").entered();
+                        write_work_item_buffers(
+                            phase_work_item_buffers,
+                            render_device,
+                            render_queue,
+                        );
+                    });
+                }
+            }
+
+            scope.spawn(async {
+                bin_unpacking_buffers
+                    .bin_unpacking_metadata
+                    .write_buffer(render_device, render_queue);
+            });
+            scope.spawn(async {
+                bin_unpacking_buffers
+                    .uniform_allocation_metadata
+                    .write_buffer(render_device, render_queue);
+            });
         });
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .uniform_allocation_metadata
-                .write_buffer(render_device, render_queue);
-        });
-    });
+    }
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.
@@ -2831,6 +2865,41 @@ pub fn write_batched_instance_buffers<GFBD>(
         &mut sparse_buffer_update_bind_groups,
         &sparse_buffer_update_pipelines,
     );
+}
+
+fn write_work_item_buffers(
+    phase_work_item_buffers: &mut PreprocessWorkItemBuffers,
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+) {
+    match *phase_work_item_buffers {
+        PreprocessWorkItemBuffers::Direct(ref mut buffer_vec) => {
+            buffer_vec.write_buffer(render_device, render_queue);
+        }
+        PreprocessWorkItemBuffers::Indirect {
+            ref mut indexed,
+            ref mut non_indexed,
+            ref mut gpu_occlusion_culling,
+        } => {
+            indexed.write_buffer(render_device, render_queue);
+            non_indexed.write_buffer(render_device, render_queue);
+
+            if let Some(GpuOcclusionCullingWorkItemBuffers {
+                ref mut late_indexed,
+                ref mut late_non_indexed,
+                late_indirect_parameters_indexed_offset: _,
+                late_indirect_parameters_non_indexed_offset: _,
+            }) = *gpu_occlusion_culling
+            {
+                if !late_indexed.is_empty() {
+                    late_indexed.write_buffer(render_device);
+                }
+                if !late_non_indexed.is_empty() {
+                    late_non_indexed.write_buffer(render_device);
+                }
+            }
+        }
+    }
 }
 
 /// Writes the bin data for each render phase to the GPU.
@@ -3101,6 +3170,50 @@ pub fn write_indirect_parameters_buffers(
 ) {
     let render_device = &*render_device;
     let render_queue = &*render_queue;
+
+    let total_items: usize = indirect_parameters_buffers
+        .values()
+        .map(|phase| {
+            phase.indexed.metadata.len()
+                + phase.non_indexed.metadata.len()
+                + phase.indexed.batch_sets.len()
+                + phase.non_indexed.batch_sets.len()
+        })
+        .sum();
+
+    if ComputeTaskPool::get().thread_num() <= 1
+        || indirect_parameters_buffers.len() <= 8
+        || total_items < 256
+    {
+        for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
+            phase_indirect_parameters_buffers
+                .indexed
+                .indirect_draw_parameters
+                .write_buffer(render_device);
+            phase_indirect_parameters_buffers
+                .non_indexed
+                .indirect_draw_parameters
+                .write_buffer(render_device);
+            phase_indirect_parameters_buffers
+                .indexed
+                .metadata
+                .write_buffer(render_device, render_queue);
+            phase_indirect_parameters_buffers
+                .non_indexed
+                .metadata
+                .write_buffer(render_device, render_queue);
+            phase_indirect_parameters_buffers
+                .indexed
+                .batch_sets
+                .write_buffer(render_device, render_queue);
+            phase_indirect_parameters_buffers
+                .non_indexed
+                .batch_sets
+                .write_buffer(render_device, render_queue);
+        }
+        return;
+    }
+
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             scope.spawn(async {

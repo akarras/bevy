@@ -87,9 +87,9 @@ use crate::{
     },
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
-        OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
-        MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        DepthPrepassDoubleBuffer, DepthPrepassNoCopy, MotionVectorPrepass, NormalPrepass,
+        Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
+        ViewPrepassTextures, MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
     schedule::Core3d,
     skybox::SkyboxPlugin,
@@ -552,6 +552,7 @@ pub fn extract_camera_prepass_phase(
                 &Camera,
                 Has<NoIndirectDrawing>,
                 Has<DepthPrepass>,
+                Has<DepthPrepassNoCopy>,
                 Has<NormalPrepass>,
                 Has<MotionVectorPrepass>,
                 Has<DeferredPrepass>,
@@ -572,6 +573,7 @@ pub fn extract_camera_prepass_phase(
         camera,
         no_indirect_drawing,
         depth_prepass,
+        depth_prepass_no_copy,
         normal_prepass,
         motion_vector_prepass,
         deferred_prepass,
@@ -625,6 +627,12 @@ pub fn extract_camera_prepass_phase(
             camera_commands.insert(DepthPrepass);
         } else {
             camera_commands.remove::<DepthPrepass>();
+        }
+
+        if depth_prepass_no_copy {
+            camera_commands.insert(DepthPrepassNoCopy);
+        } else {
+            camera_commands.remove::<DepthPrepassNoCopy>();
         }
 
         if normal_prepass {
@@ -781,6 +789,8 @@ pub fn prepare_prepass_textures(
         &ExtractedView,
         &Msaa,
         Has<DepthPrepass>,
+        Has<DepthPrepassNoCopy>,
+        Has<OcclusionCulling>,
         Has<NormalPrepass>,
         Has<MotionVectorPrepass>,
         Has<DeferredPrepass>,
@@ -806,6 +816,8 @@ pub fn prepare_prepass_textures(
         view,
         msaa,
         depth_prepass,
+        depth_prepass_no_copy,
+        occlusion_culling,
         normal_prepass,
         motion_vector_prepass,
         deferred_prepass,
@@ -828,7 +840,8 @@ pub fn prepare_prepass_textures(
 
         let size = physical_target_size.to_extents();
 
-        let cached_depth_texture1 = depth_prepass.then(|| {
+        let copy_depth = depth_prepass && (!depth_prepass_no_copy || occlusion_culling);
+        let cached_depth_texture1 = copy_depth.then(|| {
             depth_textures1
                 .entry(camera.target.clone())
                 .or_insert_with(|| {
@@ -849,7 +862,7 @@ pub fn prepare_prepass_textures(
                 .clone()
         });
 
-        let cached_depth_texture2 = depth_prepass_double_buffer.then(|| {
+        let cached_depth_texture2 = (copy_depth && depth_prepass_double_buffer).then(|| {
             depth_textures2
                 .entry(camera.target.clone())
                 .or_insert_with(|| {

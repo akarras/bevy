@@ -1,4 +1,4 @@
-use core::mem;
+use core::{any::TypeId, mem};
 
 use crate::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -49,6 +49,7 @@ use bevy_image::Image;
 use bevy_log::warn;
 use bevy_log::warn_once;
 use bevy_math::{uvec2, vec2, Mat4, URect, UVec2, UVec4, Vec2};
+use bevy_mesh::Mesh3d;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
@@ -626,21 +627,35 @@ pub fn extract_cameras(
                     Err(_) => RenderExtractedVisibleEntities::default(),
                 };
 
+            let mesh3d_visibility_class = TypeId::of::<Mesh3d>();
             for (visibility_class, visible_mesh_entities) in visible_entities.entities.iter() {
                 let render_view_visible_entities = render_visible_entities_cpu_culling
                     .classes
                     .entry(*visibility_class)
                     .or_default();
                 render_view_visible_entities.entities.clear();
-                for main_entity in visible_mesh_entities {
-                    let render_entity =
-                        match visibility_extraction_system_param.mapper.get(*main_entity) {
-                            Ok(render_entity) => render_entity.entity(),
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
+                if *visibility_class == mesh3d_visibility_class {
+                    // 3D meshes do not have synced render-world entities, so skip
+                    // per-entity `RenderEntity` lookups and emit `Entity::PLACEHOLDER`.
+                    render_view_visible_entities.entities.extend(
+                        visible_mesh_entities
+                            .iter()
+                            .map(|main_entity| (Entity::PLACEHOLDER, MainEntity::from(*main_entity))),
+                    );
+                } else {
                     render_view_visible_entities
                         .entities
-                        .push((render_entity, MainEntity::from(*main_entity)));
+                        .reserve(visible_mesh_entities.len());
+                    for main_entity in visible_mesh_entities {
+                        let render_entity =
+                            match visibility_extraction_system_param.mapper.get(*main_entity) {
+                                Ok(render_entity) => render_entity.entity(),
+                                Err(_) => Entity::PLACEHOLDER,
+                            };
+                        render_view_visible_entities
+                            .entities
+                            .push((render_entity, MainEntity::from(*main_entity)));
+                    }
                 }
             }
 

@@ -92,6 +92,7 @@ use core::slice;
 ///
 /// [`Relationship`]: crate::relationship::Relationship
 #[derive(Component, FromTemplate, Clone, PartialEq, Eq, Debug)]
+#[component(summary_tick)]
 #[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
 #[cfg_attr(
     feature = "bevy_reflect",

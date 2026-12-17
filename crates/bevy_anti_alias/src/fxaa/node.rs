@@ -1,5 +1,5 @@
 use crate::fxaa::{CameraFxaaPipeline, Fxaa, FxaaPipeline};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_resource::{
@@ -11,13 +11,18 @@ use bevy_render::{
 };
 
 pub fn fxaa(
-    view: ViewQuery<(&ViewTarget, &CameraFxaaPipeline, &Fxaa)>,
+    view: ViewQuery<(Entity, &ViewTarget, &CameraFxaaPipeline, &Fxaa)>,
+    pass_views: Query<(), With<CameraFxaaPipeline>>,
     fxaa_pipeline: Res<FxaaPipeline>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
-    mut cached_bind_group: Local<Option<(TextureViewId, BindGroup)>>,
+    mut cached_bind_groups: Local<EntityHashMap<(TextureViewId, BindGroup)>>,
 ) {
-    let (target, pipeline, fxaa) = view.into_inner();
+    let (view_entity, target, pipeline, fxaa) = view.into_inner();
+
+    // Drop the bind groups of views that no longer run the pass, so their main
+    // textures can be freed.
+    cached_bind_groups.retain(|entity, _| pass_views.contains(*entity));
 
     if !fxaa.enabled {
         return;
@@ -30,19 +35,20 @@ pub fn fxaa(
     let post_process = target.post_process_write();
     let source = post_process.source;
     let destination = post_process.destination;
-    let bind_group = match &mut *cached_bind_group {
-        Some((id, bind_group)) if source.id() == *id => bind_group,
-        cached => {
-            let bind_group = ctx.render_device().create_bind_group(
-                None,
-                &pipeline_cache.get_bind_group_layout(&fxaa_pipeline.texture_bind_group),
-                &BindGroupEntries::sequential((source, &fxaa_pipeline.sampler)),
-            );
 
-            let (_, bind_group) = cached.insert((source.id(), bind_group));
-            bind_group
-        }
-    };
+    let valid = cached_bind_groups
+        .get(&view_entity)
+        .is_some_and(|(id, _)| source.id() == *id);
+    if !valid {
+        let bind_group = ctx.render_device().create_bind_group(
+            None,
+            &pipeline_cache.get_bind_group_layout(&fxaa_pipeline.texture_bind_group),
+            &BindGroupEntries::sequential((source, &fxaa_pipeline.sampler)),
+        );
+
+        cached_bind_groups.insert(view_entity, (source.id(), bind_group));
+    }
+    let bind_group = &cached_bind_groups[&view_entity].1;
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("fxaa"),

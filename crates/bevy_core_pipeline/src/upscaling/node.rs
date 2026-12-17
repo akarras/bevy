@@ -4,7 +4,7 @@ use crate::{
 };
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
 use bevy_color::{LinearRgba, RgbPrimaries};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_math::Vec3;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -21,18 +21,20 @@ use bevy_window::{ResolvedDisplayTarget, TransferFunction, SCRGB_REFERENCE_WHITE
 
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
-    cached: Option<(TextureViewId, BindGroup)>,
+    cached: EntityHashMap<(TextureViewId, BindGroup)>,
     display_target: Option<(BufferId, BindGroup)>,
 }
 
 pub fn upscaling(
     view: ViewQuery<(
+        Entity,
         &ViewTarget,
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
         Option<&ViewDisplayTarget>,
         Option<&DynamicUniformIndex<DisplayTargetUniform>>,
     )>,
+    pass_views: Query<(), With<ViewUpscalingPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     display_target_uniforms: Res<ComponentUniforms<DisplayTargetUniform>>,
@@ -40,9 +42,13 @@ pub fn upscaling(
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (target, upscaling_target, camera, display_target, display_target_index) =
+    let (view_entity, target, upscaling_target, camera, display_target, display_target_index) =
         view.into_inner();
     let cache = &mut *cache;
+
+    // Drop the bind groups of views that no longer run the pass, so their main
+    // textures can be freed.
+    cache.cached.retain(|entity, _| pass_views.contains(*entity));
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
@@ -64,19 +70,21 @@ pub fn upscaling(
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
 
-    let bind_group = match &mut cache.cached {
-        Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
-        cached => {
-            let bind_group = blit_pipeline.create_bind_group(
-                ctx.render_device(),
-                main_texture_view,
-                &pipeline_cache,
-            );
-
-            let (_, bind_group) = cached.insert((main_texture_view.id(), bind_group));
-            bind_group
-        }
-    };
+    let valid = cache
+        .cached
+        .get(&view_entity)
+        .is_some_and(|(id, _)| main_texture_view.id() == *id);
+    if !valid {
+        let bind_group = blit_pipeline.create_bind_group(
+            ctx.render_device(),
+            main_texture_view,
+            &pipeline_cache,
+        );
+        cache
+            .cached
+            .insert(view_entity, (main_texture_view.id(), bind_group));
+    }
+    let bind_group = &cache.cached[&view_entity].1;
 
     let Some(out_attachment) = target.out_texture_color_attachment(converted_clear_color) else {
         return;

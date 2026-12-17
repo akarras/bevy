@@ -253,6 +253,21 @@ pub fn extract_morphs(
     weights_query: Extract<Query<&MorphWeights>>,
     render_device: Res<RenderDevice>,
 ) {
+    if query.is_empty() {
+        let morph_indices_empty = match &*morph_indices {
+            MorphIndices::Uniform { current, prev } => current.is_empty() && prev.is_empty(),
+            MorphIndices::Storage {
+                morph_weights_info, ..
+            } => morph_weights_info.is_empty(),
+        };
+        if morph_indices_empty
+            && uniform.current_buffer.is_empty()
+            && uniform.prev_buffer.is_empty()
+        {
+            return;
+        }
+    }
+
     // Borrow check workaround.
     let (morph_indices, uniform) = (morph_indices.into_inner(), uniform.into_inner());
 
@@ -354,6 +369,17 @@ pub fn prepare_morph_descriptors(
     meshes: Res<RenderAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
 ) {
+    if matches!(
+        &*morph_indices,
+        MorphIndices::Storage {
+            morph_weights_info,
+            gpu_descriptor_indices,
+            ..
+        } if morph_weights_info.is_empty() && gpu_descriptor_indices.is_empty()
+    ) {
+        return;
+    }
+
     // Don't do anything unless the platform supports storage buffers.
     let (
         &mut MorphIndices::Storage {

@@ -103,15 +103,15 @@ impl Default for RenderVisibilityRanges {
 }
 
 impl RenderVisibilityRanges {
-    /// Clears the per-frame entity table in preparation for a new frame.
+    /// Removes an entity from the [`RenderVisibilityRanges`] table.
     ///
-    /// `range_to_index` and `buffer` are deliberately *not* cleared: the
-    /// GPU-driven path bakes a range's buffer index into the mesh's
+    /// `range_to_index` and `buffer` are deliberately *not* cleared or shrunk:
+    /// the GPU-driven path bakes a range's buffer index into the mesh's
     /// `MeshInputUniform` at extraction and only refreshes it on re-extraction,
     /// so a range must keep the same index for the lifetime of the app or
     /// still-visible meshes would end up pointing at the wrong slot.
-    fn clear(&mut self) {
-        self.entities.clear();
+    fn remove(&mut self, entity: MainEntity) {
+        self.entities.remove(&entity);
     }
 
     /// Inserts a new entity into the [`RenderVisibilityRanges`].
@@ -198,22 +198,26 @@ impl RenderVisibilityRanges {
     }
 }
 
-/// Extracts all [`VisibilityRange`] components from the main world to the
-/// render world and inserts them into [`RenderVisibilityRanges`].
+/// Extracts changed and removed [`VisibilityRange`] components from the main
+/// world to the render world, updating [`RenderVisibilityRanges`] incrementally.
 pub fn extract_visibility_ranges(
     mut render_visibility_ranges: ResMut<RenderVisibilityRanges>,
-    visibility_ranges_query: Extract<Query<(Entity, &VisibilityRange)>>,
-    changed_ranges_query: Extract<Query<Entity, Changed<VisibilityRange>>>,
+    changed_ranges_query: Extract<Query<(Entity, &VisibilityRange), Changed<VisibilityRange>>>,
     mut removed_visibility_ranges: Extract<RemovedComponents<VisibilityRange>>,
 ) {
-    if changed_ranges_query.is_empty() && removed_visibility_ranges.read().next().is_none() {
+    let mut removed_iter = removed_visibility_ranges.read().peekable();
+    if changed_ranges_query.is_empty() && removed_iter.peek().is_none() {
         return;
     }
 
-    render_visibility_ranges.clear();
-    for (entity, visibility_range) in visibility_ranges_query.iter() {
+    for entity in removed_iter {
+        render_visibility_ranges.remove(entity.into());
+    }
+
+    for (entity, visibility_range) in changed_ranges_query.iter() {
         render_visibility_ranges.insert(entity.into(), visibility_range);
     }
+
     render_visibility_ranges.rebuild_buffer_if_dirty();
 }
 

@@ -518,15 +518,12 @@ pub fn extract_lights(
                     .entities;
                 extracted_entities.clear();
                 let visible_mesh_entities = cubemap_visible_entities.get(face_index as usize);
-                extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                    |main_entity| {
-                        let render_entity = match mapper.get(*main_entity) {
-                            Ok(render_entity) => **render_entity,
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
-                        (render_entity, MainEntity::from(*main_entity))
-                    },
-                ));
+                extracted_entities.extend(
+                    visible_mesh_entities
+                        .entities
+                        .iter()
+                        .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+                );
             }
 
             // Clear out visible entity lists corresponding to subviews that no
@@ -648,13 +645,12 @@ pub fn extract_lights(
                 .or_default()
                 .entities;
             entities_cpu_culling.clear();
-            entities_cpu_culling.extend(visible_entities.entities.iter().map(|main_entity| {
-                let render_entity = match mapper.get(*main_entity) {
-                    Ok(render_entity) => **render_entity,
-                    Err(_) => Entity::PLACEHOLDER,
-                };
-                (render_entity, MainEntity::from(*main_entity))
-            }));
+            entities_cpu_culling.extend(
+                visible_entities
+                    .entities
+                    .iter()
+                    .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+            );
 
             // Clear out visible entity lists corresponding to subviews that no
             // longer exist.
@@ -823,15 +819,12 @@ pub fn extract_lights(
                     else {
                         continue;
                     };
-                    extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                        |main_entity| {
-                            let render_entity = match mapper.get(*main_entity) {
-                                Ok(render_entity) => **render_entity,
-                                Err(_) => Entity::PLACEHOLDER,
-                            };
-                            (render_entity, MainEntity::from(*main_entity))
-                        },
-                    ));
+                    extracted_entities.extend(
+                        visible_mesh_entities
+                            .entities
+                            .iter()
+                            .map(|main_entity| (Entity::PLACEHOLDER, (*main_entity).into())),
+                    );
                 }
             }
 
@@ -2447,6 +2440,10 @@ pub(crate) fn specialize_shadows(
     work_items.clear();
     all_shadow_views.clear();
 
+    let depth_clip_control_supported = world
+        .resource::<PrepassPipeline>()
+        .depth_clip_control_supported;
+
     {
         let SpecializeShadowsSystemParam {
             render_meshes,
@@ -2595,7 +2592,13 @@ pub(crate) fn specialize_shadows(
                     _ => MeshPipelineKey::NONE,
                 };
 
-                if material.properties.prepass_reads_material() {
+                let emulate_unclipped_depth = mesh_key
+                    .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
+                    && !depth_clip_control_supported;
+                if material
+                    .properties
+                    .prepass_reads_material(mesh_key, emulate_unclipped_depth)
+                {
                     mesh_key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
                 }
 
@@ -2612,10 +2615,6 @@ pub(crate) fn specialize_shadows(
 
         pending_shadow_queues.expire_stale_views(&all_shadow_views);
     }
-
-    let depth_clip_control_supported = world
-        .resource::<PrepassPipeline>()
-        .depth_clip_control_supported;
 
     for item in work_items.drain(..) {
         let Some(prepass_specialize) = item.properties.prepass_specialize else {

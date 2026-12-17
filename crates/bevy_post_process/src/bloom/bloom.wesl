@@ -30,15 +30,19 @@ fn soft_threshold(color: vec3<f32>) -> vec3<f32> {
     return color * contribution;
 }
 
-/// luminance coefficients from Rec. 709.
-/// https://en.wikipedia.org/wiki/Rec._709
+/// Luminance coefficients matching the active working color space
+/// (Rec. 2020 when `WORKING_COLOR_SPACE_REC2020` is set, otherwise Rec. 709).
 fn tonemapping_luminance(v: vec3<f32>) -> f32 {
+@if(WORKING_COLOR_SPACE_REC2020) {
+    return dot(v, vec3<f32>(0.2627, 0.6780, 0.0593));
+} @else {
     return dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
 }
 
 /// http://graphicrants.blogspot.com/2013/12/tone-mapping.html
 fn karis_average(color: vec3<f32>) -> f32 {
-    // Luminance calculated based on Rec. 709 color primaries.
+    // Luminance calculated in the active working color space.
     // This must be done in *linear* color space.
     let luma = tonemapping_luminance(color) / 4.0;
     return 1.0 / (1.0 + luma);

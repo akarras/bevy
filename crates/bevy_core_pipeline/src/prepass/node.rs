@@ -59,8 +59,12 @@ pub fn early_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (_, _),
+        (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
+
+    // When two-phase occlusion culling is active, `late_prepass` will overwrite
+    // `prepass_depth_texture` with the complete depth buffer before any consumer reads it.
+    let copy_depth = !occlusion_culling || no_indirect_drawing;
 
     run_prepass_system(
         world,
@@ -79,6 +83,7 @@ pub fn early_prepass(
         &alpha_mask_prepass_phases,
         &pipeline_cache,
         &mut ctx,
+        copy_depth,
         "early prepass",
     );
 }
@@ -125,6 +130,7 @@ pub fn late_prepass(
         &alpha_mask_prepass_phases,
         &pipeline_cache,
         &mut ctx,
+        true,
         "late prepass",
     );
 }
@@ -151,6 +157,7 @@ fn run_prepass_system(
     alpha_mask_prepass_phases: &ViewBinnedRenderPhases<AlphaMask3dPrepass>,
     pipeline_cache: &PipelineCache,
     ctx: &mut RenderContext,
+    copy_depth: bool,
     label: &'static str,
 ) {
     let (Some(opaque_prepass_phase), Some(alpha_mask_prepass_phase)) = (
@@ -242,7 +249,8 @@ fn run_prepass_system(
     pass_span.end(&mut render_pass);
     drop(render_pass);
 
-    if deferred_prepass.is_none()
+    if copy_depth
+        && deferred_prepass.is_none()
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
     {
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710

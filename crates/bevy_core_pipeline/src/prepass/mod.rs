@@ -64,6 +64,13 @@ pub const MOTION_VECTOR_PREPASS_FORMAT: TextureFormat = TextureFormat::Rg16Float
 #[reflect(Component, Default, Clone)]
 pub struct DepthPrepass;
 
+/// Paired with [`DepthPrepass`], runs the hardware Z-prepass directly into the main view depth
+/// buffer without allocating or copying a separate sampled `prepass_depth_texture` (unless
+/// `OcclusionCulling` requires one). Cuts MSAA4 Z-prepass VRAM and bandwidth in half.
+#[derive(Component, Default, Reflect, Clone, Copy)]
+#[reflect(Component, Default, Clone)]
+pub struct DepthPrepassNoCopy;
+
 /// If added to a [`bevy_camera::Camera3d`] then vertex world normals will be copied to a separate texture available to the main pass.
 /// Normals will have normal map textures already applied.
 #[derive(Component, Default, Reflect, Clone)]

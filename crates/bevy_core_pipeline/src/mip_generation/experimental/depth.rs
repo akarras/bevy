@@ -8,6 +8,7 @@ use core::array;
 use crate::mip_generation::DownsampleShaders;
 
 use bevy_asset::Handle;
+use bevy_camera::MainPassResolutionOverride;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
@@ -66,6 +67,7 @@ pub fn early_downsample_depth(
         &ViewDepthPyramid,
         &ViewDownsampleDepthBindGroup,
         &ViewDepthStencilTexture,
+        Option<&MainPassResolutionOverride>,
         Option<&OcclusionCullingSubviewEntities>,
     )>,
     shadow_view_query: Query<(
@@ -85,6 +87,7 @@ pub fn early_downsample_depth(
         view_depth_pyramid,
         view_downsample_depth_bind_group,
         view_depth_texture,
+        resolution_override,
         maybe_view_light_entities,
     ) = view.into_inner();
 
@@ -95,6 +98,16 @@ pub fn early_downsample_depth(
         "mip_generation::early_downsample_depth",
     );
 
+    let view_size = resolution_override.map_or_else(
+        || {
+            uvec2(
+                view_depth_texture.texture().width(),
+                view_depth_texture.texture().height(),
+            )
+        },
+        |r| r.0,
+    );
+
     // Downsample depth for the main Z-buffer.
     downsample_depth(
         "early_downsample_depth",
@@ -103,10 +116,7 @@ pub fn early_downsample_depth(
         &pipeline_cache,
         view_depth_pyramid,
         view_downsample_depth_bind_group,
-        uvec2(
-            view_depth_texture.texture().width(),
-            view_depth_texture.texture().height(),
-        ),
+        view_size,
         view_depth_texture.texture().sample_count(),
     );
 
@@ -149,6 +159,7 @@ pub fn late_downsample_depth(
         &ViewDepthPyramid,
         &ViewDownsampleDepthBindGroup,
         &ViewDepthStencilTexture,
+        Option<&MainPassResolutionOverride>,
         Option<&OcclusionCullingSubviewEntities>,
     )>,
     shadow_view_query: Query<(
@@ -168,8 +179,19 @@ pub fn late_downsample_depth(
         view_depth_pyramid,
         view_downsample_depth_bind_group,
         view_depth_texture,
+        resolution_override,
         maybe_view_light_entities,
     ) = view.into_inner();
+
+    let view_size = resolution_override.map_or_else(
+        || {
+            uvec2(
+                view_depth_texture.texture().width(),
+                view_depth_texture.texture().height(),
+            )
+        },
+        |r| r.0,
+    );
 
     // Downsample depth for the main Z-buffer.
     downsample_depth(
@@ -179,10 +201,7 @@ pub fn late_downsample_depth(
         &pipeline_cache,
         view_depth_pyramid,
         view_downsample_depth_bind_group,
-        uvec2(
-            view_depth_texture.texture().width(),
-            view_depth_texture.texture().height(),
-        ),
+        view_size,
         view_depth_texture.texture().sample_count(),
     );
 
@@ -250,14 +269,20 @@ fn downsample_depth(
         return;
     };
 
-    // Run the depth downsampling.
-    view_depth_pyramid.downsample_depth_with_ctx(
+    // Run the depth downsampling. Pack `{ max_mip_level: u32, _padding: u32, viewport_size: vec2<u32> }`
+    // to match WGSL 8-byte alignment for `vec2<u32>`.
+    let mut immediates = [0u8; 16];
+    immediates[0..4].copy_from_slice(&view_depth_pyramid.mip_count.to_le_bytes());
+    immediates[8..12].copy_from_slice(&view_size.x.to_le_bytes());
+    immediates[12..16].copy_from_slice(&view_size.y.to_le_bytes());
+    view_depth_pyramid.downsample_depth_with_immediates(
         label,
         ctx,
         view_size,
         view_downsample_depth_bind_group,
         first_downsample_depth_pipeline,
         second_downsample_depth_pipeline,
+        &immediates,
     );
 }
 
@@ -476,7 +501,7 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
         ComputePipelineDescriptor {
             label: Some(label),
             layout: vec![self.bind_group_layout.clone()],
-            immediate_size: 4,
+            immediate_size: 16,
             shader: self.shader.clone(),
             shader_defs,
             entry_point: Some(if key.contains(DownsampleDepthPipelineKey::SECOND_PHASE) {
@@ -661,6 +686,27 @@ impl ViewDepthPyramid {
         downsample_depth_first_pipeline: &ComputePipeline,
         downsample_depth_second_pipeline: &ComputePipeline,
     ) {
+        self.downsample_depth_with_immediates(
+            label,
+            ctx,
+            view_size,
+            downsample_depth_bind_group,
+            downsample_depth_first_pipeline,
+            downsample_depth_second_pipeline,
+            &self.mip_count.to_le_bytes(),
+        );
+    }
+
+    fn downsample_depth_with_immediates(
+        &self,
+        label: &str,
+        ctx: &mut RenderContext,
+        view_size: UVec2,
+        downsample_depth_bind_group: &BindGroup,
+        downsample_depth_first_pipeline: &ComputePipeline,
+        downsample_depth_second_pipeline: &ComputePipeline,
+        immediates: &[u8],
+    ) {
         // We need to make sure that every mip level the single-pass
         // downsampling (SPD) shader sees has lengths that are powers of two for
         // correct conservative depth buffer downsampling. To do this, we
@@ -683,8 +729,8 @@ impl ViewDepthPyramid {
             timestamp_writes: None,
         });
         downsample_pass.set_pipeline(downsample_depth_first_pipeline);
-        // Pass the mip count as an immediate, for simplicity.
-        downsample_pass.set_immediates(0, &self.mip_count.to_le_bytes());
+        // Pass the mip count (and active viewport size for non-meshlet views) as immediates.
+        downsample_pass.set_immediates(0, immediates);
         downsample_pass.set_bind_group(0, downsample_depth_bind_group, &[]);
         downsample_pass.dispatch_workgroups(
             virtual_view_size.x.div_ceil(64),
@@ -705,7 +751,10 @@ pub fn prepare_view_depth_pyramids(
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     depth_pyramid_dummy_texture: Res<DepthPyramidDummyTexture>,
-    views: Query<(Entity, &ExtractedView), (With<OcclusionCulling>, Without<NoIndirectDrawing>)>,
+    views: Query<
+        (Entity, &ExtractedView, Option<&MainPassResolutionOverride>),
+        (With<OcclusionCulling>, Without<NoIndirectDrawing>),
+    >,
     stale_views: Query<Entity, (With<ViewDepthPyramid>, Without<OcclusionCulling>)>,
 ) {
     // Remove old resources when occlusion culling gets disabled
@@ -715,12 +764,13 @@ pub fn prepare_view_depth_pyramids(
             .remove::<(ViewDepthPyramid, ViewDownsampleDepthBindGroup)>();
     }
 
-    for (view_entity, view) in &views {
+    for (view_entity, view, resolution_override) in &views {
+        let size = resolution_override.map_or(view.viewport.zw(), |r| r.0);
         commands.entity(view_entity).insert(ViewDepthPyramid::new(
             &render_device,
             &mut texture_cache,
             &depth_pyramid_dummy_texture,
-            view.viewport.zw(),
+            size,
             "view depth pyramid texture",
             "view depth pyramid texture view",
         ));
