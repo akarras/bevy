@@ -147,6 +147,7 @@ pub enum LayoutError {
 pub fn clear_transient_dirty_flags(mut computed_layout_query: Query<&mut ComputedLayout>) {
     computed_layout_query
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(512))
         .for_each(|mut computed_layout| {
             computed_layout.clear_transient_dirty_flags();
         });
@@ -248,6 +249,7 @@ pub fn sync_taffy_styles_with_nodes(
 ) {
     update_query
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(256))
         .for_each(|(node, target, em_size, mut taffy_style)| {
             if node.is_changed()
                 || target.is_changed()
@@ -473,7 +475,11 @@ pub fn ui_layout_system(
     }
 
     // Clear any UI node entities that became unreachable due to hierarchy changes.
-    node_queries.p1().par_iter_mut().for_each(
+    node_queries
+        .p1()
+        .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(256))
+        .for_each(
         |(mut node, mut global_transform, mut computed_layout, is_ghost)| {
             let reached = computed_layout.reached();
             if !reached {
@@ -850,6 +856,7 @@ pub fn update_border_radius(
 ) {
     node_update_query
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(256))
         .for_each(|(mut node, style, target)| {
             // We don't trigger change detection for changes to border radius
             // unless the border radius actually changed

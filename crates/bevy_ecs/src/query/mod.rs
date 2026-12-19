@@ -773,6 +773,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn par_iter_empty_and_single_batch_inline_fastpath() {
+        use crate::{batching::BatchingStrategy, entity::UniqueEntityVec};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+
+        let mut world = World::new();
+        let mut state = SystemState::<Query<(&A, &mut B)>>::new(&mut world);
+
+        // Empty query should not panic or invoke closure.
+        let calls = AtomicUsize::new(0);
+        {
+            let mut query = state.get_mut(&mut world).unwrap();
+            query
+                .par_iter_mut()
+                .batching_strategy(BatchingStrategy::new().min_batch_size(64))
+                .for_each(|_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+            let empty_unique = UniqueEntityVec::new();
+            query
+                .par_iter_many_unique_mut(&empty_unique)
+                .batching_strategy(BatchingStrategy::new().min_batch_size(64))
+                .for_each(|_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Small query (<= min_batch_size) runs inline and visits every item once.
+        let entities: Vec<Entity> = world.spawn_batch((0..32).map(|i| (A(i), B(0)))).collect();
+        let subset: UniqueEntityVec = entities.iter().copied().collect();
+        {
+            let mut query = state.get_mut(&mut world).unwrap();
+            query
+                .par_iter_mut()
+                .batching_strategy(BatchingStrategy::new().min_batch_size(64))
+                .for_each(|(a, mut b)| {
+                    b.0 = a.0 * 2;
+                });
+            query
+                .par_iter_many_unique_mut(&subset)
+                .batching_strategy(BatchingStrategy::new().min_batch_size(64))
+                .for_each(|item| {
+                    let (_, mut b) = item.unwrap();
+                    b.0 += 1;
+                });
+        }
+        for (i, &entity) in entities.iter().enumerate() {
+            assert_eq!(world.get::<B>(entity).unwrap().0, i * 2 + 1);
+        }
+    }
+
     // regression test for https://github.com/bevyengine/bevy/pull/23352
     #[test]
     // presence/lack of trailing commas are significant in this test, so skip rustfmt

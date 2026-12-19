@@ -3,6 +3,8 @@ use crate::{
     helper::TransformHelper,
 };
 
+#[cfg(feature = "multi_threaded")]
+use bevy_ecs::batching::BatchingStrategy;
 use bevy_ecs::{prelude::*, query::QueryFilter};
 
 /// Generic system that propagates transforms,
@@ -58,6 +60,7 @@ pub fn sync_simple_transforms(
     query
         .p0()
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(256))
         .for_each(|(transform, mut global_transform)| {
             *global_transform = GlobalTransform::from(*transform);
         });
@@ -133,23 +136,33 @@ pub fn mark_dirty_trees(
     }
 
     // Simple serial implementation that iterates changed entities and traverses the tree.
-    #[cfg(not(feature = "multi_threaded"))]
-    for entity in changed.iter().chain(orphaned.read()) {
-        let mut next = entity;
-        while let Ok(mut tree) = transforms.get_mut(next) {
-            if tree.is_changed() && !tree.is_added() {
-                // If the component was changed, this part of the tree has already been processed.
-                // Ignore this if the change was caused by the component being added.
-                break;
+    let mark_serial = |changed: &Query<
+        Entity,
+        Or<(Changed<Transform>, Changed<ChildOf>, Added<GlobalTransform>)>,
+    >,
+                       orphaned: &mut RemovedComponents<ChildOf>,
+                       transforms: &mut Query<&mut TransformTreeChanged>,
+                       parents: &Query<&ChildOf>| {
+        for entity in changed.iter().chain(orphaned.read()) {
+            let mut next = entity;
+            while let Ok(mut tree) = transforms.get_mut(next) {
+                if tree.is_changed() && !tree.is_added() {
+                    // If the component was changed, this part of the tree has already been processed.
+                    // Ignore this if the change was caused by the component being added.
+                    break;
+                }
+                tree.set_changed();
+                if let Ok(parent) = parents.get(next).map(ChildOf::parent) {
+                    next = parent;
+                } else {
+                    break;
+                };
             }
-            tree.set_changed();
-            if let Ok(parent) = parents.get(next).map(ChildOf::parent) {
-                next = parent;
-            } else {
-                break;
-            };
         }
-    }
+    };
+
+    #[cfg(not(feature = "multi_threaded"))]
+    mark_serial(&changed, &mut orphaned, &mut transforms, &parents);
 
     // Concurrent and parallel implementation with three sets of asynchronous workers:
     //
@@ -165,10 +178,27 @@ pub fn mark_dirty_trees(
     #[cfg(feature = "multi_threaded")]
     {
         use bevy_tasks::ComputeTaskPool;
-        use core::sync::atomic::Ordering;
+        use core::sync::atomic::{AtomicBool, Ordering};
         #[cfg(feature = "trace")]
         use tracing::{info_span, Instrument};
 
+        // For small and medium scenes, the serial walk finishes in microseconds without
+        // spawning `thread_num()` async tasks, channel allocations, or atomic bitset resets.
+        const SERIAL_CANDIDATE_THRESHOLD: usize = 4096;
+        let max_candidates = changed
+            .iter()
+            .size_hint()
+            .1
+            .unwrap_or(usize::MAX)
+            .saturating_add(orphaned.len());
+        if max_candidates <= SERIAL_CANDIDATE_THRESHOLD
+            || ComputeTaskPool::try_get().is_none_or(|pool| pool.thread_num() <= 1)
+        {
+            mark_serial(&changed, &mut orphaned, &mut transforms, &parents);
+            return;
+        }
+
+        let had_traversal = AtomicBool::new(false);
         ComputeTaskPool::get().scope(|scope| {
             traversal_channels.chunk_size = 1024;
             consumer_channels.chunk_size = 1024;
@@ -177,6 +207,7 @@ pub fn mark_dirty_trees(
             let shared_bitset: &[core::sync::atomic::AtomicU64] = &shared_bitset;
             let local_bitset = &*local_bitset;
             let parents_ref = &parents;
+            let had_traversal = &had_traversal;
 
             // Consumer: drain the channel of moved entities and call set_changed() on the marker.
             scope.spawn({
@@ -202,6 +233,7 @@ pub fn mark_dirty_trees(
                 scope.spawn({
                     let fut = async move {
                         while let Ok(mut chunk) = traversal_rx.recv().await {
+                            had_traversal.store(true, Ordering::Relaxed);
                             for mut entity in chunk.drain() {
                                 let mut first_iteration = true;
                                 'traverse_hierarchy: loop {
@@ -270,13 +302,16 @@ pub fn mark_dirty_trees(
                     let _ = consumer_tx.send_blocking(entity);
                 }
                 // Changed<> table scans are slow, so we parallelize them to improve performance.
-                changed.par_iter().for_each_init(
-                    || (traversal_tx.clone(), consumer_tx.clone()),
-                    |(traversal_tx, consumer_tx), entity| {
-                        let _ = traversal_tx.send_blocking(entity);
-                        let _ = consumer_tx.send_blocking(entity);
-                    },
-                );
+                changed
+                    .par_iter()
+                    .batching_strategy(BatchingStrategy::new().min_batch_size(512))
+                    .for_each_init(
+                        || (traversal_tx.clone(), consumer_tx.clone()),
+                        |(traversal_tx, consumer_tx), entity| {
+                            let _ = traversal_tx.send_blocking(entity);
+                            let _ = consumer_tx.send_blocking(entity);
+                        },
+                    );
             };
             #[cfg(feature = "trace")]
             info_span!("producer_mark_dirty").in_scope(&mut producer);
@@ -284,22 +319,24 @@ pub fn mark_dirty_trees(
             producer();
         });
 
-        // Merge thread-local bitsets into the shared bitset, growing it to accommodate the largest
-        // entity index we have encountered so far. At steady-state, these local bitsets stay empty.
-        for local_bitset in local_bitset.iter_mut() {
-            if local_bitset.is_empty() {
-                continue;
+        if had_traversal.load(Ordering::Relaxed) {
+            // Merge thread-local bitsets into the shared bitset, growing it to accommodate the largest
+            // entity index we have encountered so far. At steady-state, these local bitsets stay empty.
+            for local_bitset in local_bitset.iter_mut() {
+                if local_bitset.is_empty() {
+                    continue;
+                }
+                if local_bitset.len() > shared_bitset.len() {
+                    shared_bitset.resize_with(local_bitset.len(), Default::default);
+                }
+                local_bitset.clear();
             }
-            if local_bitset.len() > shared_bitset.len() {
-                shared_bitset.resize_with(local_bitset.len(), Default::default);
-            }
-            local_bitset.clear();
-        }
 
-        // Reset the bitset for the next frame while preserving the `Vec` length. Using `clear()`
-        // would shrink the length to 0 and force every entity through the overflow path next frame.
-        for w in shared_bitset.iter() {
-            w.store(0, Ordering::Relaxed);
+            // Reset the bitset for the next frame while preserving the `Vec` length. Using `clear()`
+            // would shrink the length to 0 and force every entity through the overflow path next frame.
+            for w in shared_bitset.iter() {
+                w.store(0, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -487,10 +524,13 @@ mod parallel {
     // TODO: this implementation could be used in no_std if there are equivalents of these.
     use crate::systems::StaticTransformOptimizations;
     use alloc::{sync::Arc, vec::Vec};
-    use bevy_ecs::{entity::UniqueEntitySlice, prelude::*, system::lifetimeless::Read};
+    use bevy_ecs::{
+        batching::BatchingStrategy, entity::UniqueEntitySlice, prelude::*,
+        system::lifetimeless::Read,
+    };
     use bevy_tasks::{ComputeTaskPool, TaskPool};
     use bevy_utils::Parallel;
-    use core::sync::atomic::{AtomicI32, Ordering};
+    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::sync::{
         mpsc::{Receiver, Sender},
         Mutex,
@@ -517,64 +557,149 @@ mod parallel {
         nodes: NodeQuery,
         static_optimizations: Res<StaticTransformOptimizations>,
     ) {
+        queue.pending_batches.store(0, Ordering::Relaxed);
+
         // Process roots in parallel, seeding the work queue
-        roots.par_iter_mut().for_each_init(
-            || queue.local_queue.borrow_local_mut(),
-            |outbox, (parent, transform, mut parent_transform, children, transform_tree)| {
-                if static_optimizations.is_enabled() && !transform_tree.is_changed() {
-                    // Early exit if the subtree is static and the optimization is enabled.
-                    return;
-                }
+        roots
+            .par_iter_mut()
+            .batching_strategy(BatchingStrategy::new().min_batch_size(64))
+            .for_each_init(
+                || queue.local_queue.borrow_local_mut(),
+                |outbox, (parent, transform, mut parent_transform, children, transform_tree)| {
+                    if static_optimizations.is_enabled() && !transform_tree.is_changed() {
+                        // Early exit if the subtree is static and the optimization is enabled.
+                        return;
+                    }
 
-                *parent_transform = GlobalTransform::from(*transform);
+                    *parent_transform = GlobalTransform::from(*transform);
 
-                // SAFETY: the parent entities passed into this function are taken from iterating
-                // over the root entity query. Queries iterate over disjoint entities, preventing
-                // mutable aliasing, and making this call safe.
-                #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
-                unsafe {
-                    propagate_descendants_unchecked(
-                        parent,
-                        parent_transform,
-                        children,
-                        &nodes,
-                        outbox,
-                        &queue,
-                        &static_optimizations,
-                        // Need to revisit this single-max-depth by profiling more representative
-                        // scenes. It's possible that it is actually beneficial to go deep into the
-                        // hierarchy to build up a good task queue before starting the workers.
-                        // However, we avoid this for now to prevent cases where only a single
-                        // thread is going deep into the hierarchy while the others sit idle, which
-                        // is the problem that the tasks sharing workers already solve.
-                        1,
-                    );
-                }
-            },
-        );
-        // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
-        // number of channel sends by avoiding sending partial batches.
-        queue.send_batches();
+                    // SAFETY: the parent entities passed into this function are taken from iterating
+                    // over the root entity query. Queries iterate over disjoint entities, preventing
+                    // mutable aliasing, and making this call safe.
+                    #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                    unsafe {
+                        propagate_descendants_unchecked(
+                            parent,
+                            parent_transform,
+                            children,
+                            &nodes,
+                            outbox,
+                            &queue,
+                            &static_optimizations,
+                            // Need to revisit this single-max-depth by profiling more representative
+                            // scenes. It's possible that it is actually beneficial to go deep into the
+                            // hierarchy to build up a good task queue before starting the workers.
+                            // However, we avoid this for now to prevent cases where only a single
+                            // thread is going deep into the hierarchy while the others sit idle, which
+                            // is the problem that the tasks sharing workers already solve.
+                            1,
+                        );
+                    }
+                },
+            );
 
-        if let Ok(rx) = queue.receiver.try_lock() {
-            if let Some(task) = rx.try_iter().next() {
-                // This is a bit silly, but the only way to see if there is any work is to grab a
-                // task. Peeking will remove the task even if you don't call `next`, resulting in
-                // dropping a task. What we do here is grab the first task if there is one, then
-                // immediately send it to the back of the queue.
-                queue.sender.send(task).ok();
-            } else {
-                return; // No work, don't bother spawning any tasks
-            }
+        let queued_count: usize = queue.local_queue.iter_mut().map(|outbox| outbox.len()).sum();
+        if queued_count == 0 && queue.pending_batches.load(Ordering::Relaxed) == 0 {
+            return;
         }
 
-        // Spawn workers on the task pool to recursively propagate the hierarchy in parallel.
+        // Fast path for small/medium dirty hierarchies: process inline without channel sends,
+        // `Vec` cloning, `Mutex` contention, or spawning `thread_num() - 1` spin-wait workers.
+        // If traversal fans out beyond `CHUNK_SIZE`, spill to the shared channel and transition
+        // seamlessly to parallel workers.
+        if queued_count <= WorkQueue::CHUNK_SIZE
+            && queue.pending_batches.load(Ordering::Relaxed) == 0
+        {
+            let mut inline_tasks = core::mem::take(&mut queue.inline_tasks);
+            let mut inline_outbox = core::mem::take(&mut queue.inline_outbox);
+            inline_tasks.clear();
+            inline_outbox.clear();
+            for outbox in queue.local_queue.iter_mut() {
+                inline_tasks.append(outbox);
+            }
+
+            let mut spilled = false;
+            while let Some(parent) = inline_tasks.pop() {
+                // SAFETY: each entity in `inline_tasks` is a disjoint subtree root produced by
+                // `roots` or `propagate_descendants_unchecked`, and this loop runs exclusively on
+                // the calling thread with no concurrent workers.
+                #[expect(unsafe_code, reason = "Mutating disjoint entities")]
+                unsafe {
+                    let (_, (_, p_global_transform, _), (p_children, _)) =
+                        nodes.get_unchecked(parent).unwrap();
+                    propagate_descendants_unchecked(
+                        parent,
+                        p_global_transform,
+                        p_children.unwrap(),
+                        &nodes,
+                        &mut inline_outbox,
+                        &queue,
+                        &static_optimizations,
+                        10_000,
+                    );
+                }
+
+                if queue.pending_batches.load(Ordering::Relaxed) > 0 {
+                    if !inline_outbox.is_empty() {
+                        WorkQueue::send_batches_with(
+                            &queue.sender,
+                            &queue.pending_batches,
+                            &mut inline_outbox,
+                        );
+                    }
+                    if !inline_tasks.is_empty() {
+                        WorkQueue::send_batches_with(
+                            &queue.sender,
+                            &queue.pending_batches,
+                            &mut inline_tasks,
+                        );
+                    }
+                    spilled = true;
+                    break;
+                }
+
+                inline_tasks.append(&mut inline_outbox);
+                if inline_tasks.len() > WorkQueue::CHUNK_SIZE {
+                    WorkQueue::send_batches_with(
+                        &queue.sender,
+                        &queue.pending_batches,
+                        &mut inline_tasks,
+                    );
+                    spilled = true;
+                    break;
+                }
+            }
+
+            queue.inline_tasks = inline_tasks;
+            queue.inline_outbox = inline_outbox;
+            if !spilled {
+                return;
+            }
+        } else {
+            // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
+            // number of channel sends by avoiding sending partial batches.
+            queue.send_batches();
+        }
+
+        let initial_batches = queue.pending_batches.load(Ordering::Relaxed);
+        if initial_batches == 0 {
+            return;
+        }
+
+        // Spawn workers on the task pool to recursively propagate the hierarchy in parallel,
+        // scaling the worker count with available work instead of waking every core on tiny queues.
         let task_pool = ComputeTaskPool::get_or_init(TaskPool::default);
+        let max_workers = task_pool.thread_num().saturating_sub(1);
+        let worker_count = max_workers.min(initial_batches.saturating_mul(4));
+        if worker_count == 0 {
+            propagation_worker(&queue, &nodes, &static_optimizations);
+            return;
+        }
         task_pool.scope(|s| {
-            (1..task_pool.thread_num()) // First worker is run locally instead of the task pool.
-                .for_each(|_| {
-                    s.spawn(async { propagation_worker(&queue, &nodes, &static_optimizations) });
-                });
+            for _ in 0..worker_count {
+                // First worker is run locally instead of the task pool.
+                s.spawn(async { propagation_worker(&queue, &nodes, &static_optimizations) });
+            }
             propagation_worker(&queue, &nodes, &static_optimizations);
         });
     }
@@ -591,11 +716,12 @@ mod parallel {
         let _span = tracing::info_span!("transform propagation worker").entered();
 
         let mut outbox = queue.local_queue.borrow_local_mut();
+        let mut empty_spins = 0u32;
         loop {
             // Try to acquire a lock on the work queue in a tight loop. Profiling shows this is much
             // more efficient than relying on `.lock()`, which causes gaps to form between tasks.
             let Ok(rx) = queue.receiver.try_lock() else {
-                core::hint::spin_loop(); // No apparent impact on profiles, but best practice.
+                core::hint::spin_loop();
                 continue;
             };
             // If the queue is empty and no other threads are busy processing work, we can conclude
@@ -604,8 +730,16 @@ mod parallel {
                 if queue.busy_threads.load(Ordering::Relaxed) == 0 {
                     break; // All work is complete, kill the worker
                 }
+                drop(rx);
+                empty_spins += 1;
+                if empty_spins < 16 {
+                    core::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
                 continue; // No work to do now, but another thread is busy creating more work.
             };
+            empty_spins = 0;
             if tasks.is_empty() {
                 continue; // This shouldn't happen, but if it does, we might as well stop early.
             }
@@ -650,7 +784,7 @@ mod parallel {
                     );
                 }
             }
-            WorkQueue::send_batches_with(&queue.sender, &mut outbox);
+            WorkQueue::send_batches_with(&queue.sender, &queue.pending_batches, &mut outbox);
             queue.busy_threads.fetch_add(-1, Ordering::Relaxed);
         }
     }
@@ -740,7 +874,7 @@ mod parallel {
                 // Send chunks during traversal. This allows sharing tasks with other threads before
                 // fully completing the traversal.
                 if outbox.len() >= WorkQueue::CHUNK_SIZE {
-                    WorkQueue::send_batches_with(&queue.sender, outbox);
+                    WorkQueue::send_batches_with(&queue.sender, &queue.pending_batches, outbox);
                 }
             }
         }
@@ -767,18 +901,24 @@ mod parallel {
         /// A semaphore that tracks how many threads are busy doing work. Used to determine when
         /// there is no more work to do.
         busy_threads: AtomicI32,
+        pending_batches: AtomicUsize,
         sender: Sender<Vec<Entity>>,
         receiver: Arc<Mutex<Receiver<Vec<Entity>>>>,
         local_queue: Parallel<Vec<Entity>>,
+        inline_tasks: Vec<Entity>,
+        inline_outbox: Vec<Entity>,
     }
     impl Default for WorkQueue {
         fn default() -> Self {
             let (tx, rx) = std::sync::mpsc::channel();
             Self {
                 busy_threads: AtomicI32::default(),
+                pending_batches: AtomicUsize::default(),
                 sender: tx,
                 receiver: Arc::new(Mutex::new(rx)),
                 local_queue: Default::default(),
+                inline_tasks: Vec::new(),
+                inline_outbox: Vec::new(),
             }
         }
     }
@@ -786,12 +926,22 @@ mod parallel {
         const CHUNK_SIZE: usize = 512;
 
         #[inline]
-        fn send_batches_with(sender: &Sender<Vec<Entity>>, outbox: &mut Vec<Entity>) {
+        fn send_batches_with(
+            sender: &Sender<Vec<Entity>>,
+            pending_batches: &AtomicUsize,
+            outbox: &mut Vec<Entity>,
+        ) {
+            let mut sent = 0usize;
             for chunk in outbox
                 .chunks(WorkQueue::CHUNK_SIZE)
                 .filter(|c| !c.is_empty())
             {
-                sender.send(chunk.to_vec()).ok();
+                if sender.send(chunk.to_vec()).is_ok() {
+                    sent += 1;
+                }
+            }
+            if sent > 0 {
+                pending_batches.fetch_add(sent, Ordering::Relaxed);
             }
             outbox.clear();
         }
@@ -800,6 +950,7 @@ mod parallel {
         fn send_batches(&mut self) {
             let Self {
                 sender,
+                pending_batches,
                 local_queue,
                 ..
             } = self;
@@ -807,7 +958,7 @@ mod parallel {
             // into a larger allocation.
             local_queue
                 .iter_mut()
-                .for_each(|outbox| Self::send_batches_with(sender, outbox));
+                .for_each(|outbox| Self::send_batches_with(sender, pending_batches, outbox));
         }
     }
 }
@@ -1280,6 +1431,113 @@ mod test {
                 global_transform,
                 &(GlobalTransform::from(*root_transform) * *transform),
                 "respawned child kept a stale GlobalTransform",
+            );
+        }
+    }
+
+    #[test]
+    fn inline_propagation_spills_cleanly_to_parallel_on_wide_subtree() {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut world = World::default();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                mark_dirty_trees,
+                sync_simple_transforms,
+                propagate_parent_transforms,
+            )
+                .chain(),
+        );
+        world.insert_resource(StaticTransformOptimizations::default());
+
+        // Single root -> single hub -> 700 sub-parents (> CHUNK_SIZE=512) -> 2 leaves each.
+        // Exercises the inline fast-path starting with 1 queued entity and spilling mid-traversal
+        // into the parallel worker pool without dropping or double-visiting any node.
+        let root = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0)).id();
+        let hub = world
+            .spawn((Transform::from_xyz(0.0, 2.0, 0.0), ChildOf(root)))
+            .id();
+        let mut leaves = Vec::new();
+        for i in 0..700 {
+            let parent = world
+                .spawn((Transform::from_xyz(0.0, 0.0, i as f32), ChildOf(hub)))
+                .id();
+            for j in 0..2 {
+                let leaf = world
+                    .spawn((
+                        Transform::from_xyz(j as f32, 0.5, 0.0),
+                        ChildOf(parent),
+                    ))
+                    .id();
+                leaves.push((leaf, Vec3::new(1.0 + j as f32, 2.5, i as f32)));
+            }
+        }
+
+        schedule.run(&mut world);
+        for &(leaf, expected) in &leaves {
+            assert_eq!(
+                world.get::<GlobalTransform>(leaf).unwrap().translation(),
+                expected
+            );
+        }
+
+        // Mutate the root and verify incremental propagation updates every descendant again.
+        world.get_mut::<Transform>(root).unwrap().translation.x = 10.0;
+        schedule.run(&mut world);
+        for &(leaf, expected) in &leaves {
+            assert_eq!(
+                world.get::<GlobalTransform>(leaf).unwrap().translation(),
+                expected + Vec3::new(9.0, 0.0, 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn large_scene_parallel_mark_dirty_trees_propagates_updates() {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut world = World::default();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                mark_dirty_trees,
+                sync_simple_transforms,
+                propagate_parent_transforms,
+            )
+                .chain(),
+        );
+        world.insert_resource(StaticTransformOptimizations::default());
+
+        // Exceed SERIAL_CANDIDATE_THRESHOLD (4096) to exercise the parallel mark_dirty_trees path.
+        let mut pairs = Vec::with_capacity(2200);
+        for i in 0..2200 {
+            let root = world.spawn(Transform::from_xyz(i as f32, 0.0, 0.0)).id();
+            let child = world
+                .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(root)))
+                .id();
+            pairs.push((root, child, i as f32));
+        }
+
+        schedule.run(&mut world);
+        // Second run with zero mutations exercises the idle parallel path (had_traversal == false).
+        schedule.run(&mut world);
+
+        // Mutate a subset of leaves and roots and verify parallel propagation picks them up.
+        for &(root, child, x) in pairs.iter().step_by(37) {
+            world.get_mut::<Transform>(root).unwrap().translation.z = 5.0;
+            world.get_mut::<Transform>(child).unwrap().translation.y = 3.0;
+            let _ = x;
+        }
+        schedule.run(&mut world);
+
+        for (idx, &(_, child, x)) in pairs.iter().enumerate() {
+            let expected = if idx % 37 == 0 {
+                Vec3::new(x, 3.0, 5.0)
+            } else {
+                Vec3::new(x, 1.0, 0.0)
+            };
+            assert_eq!(
+                world.get::<GlobalTransform>(child).unwrap().translation(),
+                expected
             );
         }
     }

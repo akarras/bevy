@@ -1058,6 +1058,7 @@ pub fn advance_animations(
     let delta_seconds = time.delta_secs();
     players
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(64))
         .for_each(|(mut player, graph_handle)| {
             // Skip empty or fully paused players without triggering change detection.
             if player.active_animations.is_empty() || player.all_paused() {
@@ -1117,6 +1118,7 @@ pub fn animate_targets(
     // Evaluate all animation targets in parallel.
     targets
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(64))
         .for_each(|(entity, &target_id, &AnimatedBy(player_id), entity_mut)| {
             let (animation_player, animation_graph_id) =
                 if let Ok((player, graph_handle)) = players.get(player_id) {
