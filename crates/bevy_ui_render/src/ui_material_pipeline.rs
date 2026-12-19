@@ -509,19 +509,26 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
     ui_material_pipeline: Res<UiMaterialPipeline<M>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     mut previous_len: Local<usize>,
+    mut cached_buffer_ids: Local<Option<(BufferId, BufferId)>>,
 ) {
-    if let (Some(view_binding), Some(globals_binding)) = (
+    if let (Some(view_buffer), Some(view_binding), Some(globals_buf), Some(globals_binding)) = (
+        view_uniforms.uniforms.buffer(),
         view_uniforms.uniforms.binding(),
+        globals_buffer.buffer.buffer(),
         globals_buffer.buffer.binding(),
     ) {
         let mut batches: Vec<(Entity, UiMaterialBatch<M>)> = Vec::with_capacity(*previous_len);
 
         ui_meta.vertices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "ui_material_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&ui_material_pipeline.view_layout),
-            &BindGroupEntries::sequential((view_binding, globals_binding)),
-        ));
+        let buffer_ids = (view_buffer.id(), globals_buf.id());
+        if ui_meta.view_bind_group.is_none() || *cached_buffer_ids != Some(buffer_ids) {
+            ui_meta.view_bind_group = Some(render_device.create_bind_group(
+                "ui_material_view_bind_group",
+                &pipeline_cache.get_bind_group_layout(&ui_material_pipeline.view_layout),
+                &BindGroupEntries::sequential((view_binding, globals_binding)),
+            ));
+            *cached_buffer_ids = Some(buffer_ids);
+        }
         let mut index = 0;
 
         for ui_phase in phases.values_mut() {

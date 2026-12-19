@@ -21,7 +21,7 @@ use bevy_math::{Affine3A, FloatOrd, Mat4, Quat, Vec3, Vec4};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
     render_asset::RenderAssets,
-    render_resource::{DynamicUniformBuffer, Sampler, ShaderType, TextureView},
+    render_resource::{DynamicUniformBuffer, Sampler, ShaderType, TextureView, TextureViewId},
     renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
     settings::WgpuFeatures,
     sync_world::{MainEntity, MainEntityHashMap, RenderEntity},
@@ -735,6 +735,7 @@ where
 /// populates `sampler` if this is the first such view.
 pub(crate) fn add_cubemap_texture_view<'a>(
     texture_views: &mut Vec<&'a <TextureView as Deref>::Target>,
+    texture_view_ids: &mut Vec<TextureViewId>,
     sampler: &mut Option<&'a Sampler>,
     image_id: AssetId<Image>,
     images: &'a RenderAssets<GpuImage>,
@@ -744,6 +745,7 @@ pub(crate) fn add_cubemap_texture_view<'a>(
         None => {
             // Use the fallback image if the cubemap isn't loaded yet.
             texture_views.push(&*fallback_image.cube.texture_view);
+            texture_view_ids.push(fallback_image.cube.texture_view.id());
         }
         Some(image) => {
             // If this is the first texture view, populate `sampler`.
@@ -752,6 +754,7 @@ pub(crate) fn add_cubemap_texture_view<'a>(
             }
 
             texture_views.push(&*image.texture_view);
+            texture_view_ids.push(image.texture_view.id());
         }
     }
 }

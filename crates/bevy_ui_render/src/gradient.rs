@@ -868,17 +868,24 @@ pub fn prepare_gradient(
     gradients_pipeline: Res<GradientPipeline>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     mut previous_len: Local<usize>,
+    mut cached_view_buffer_id: Local<Option<BufferId>>,
 ) {
-    if let Some(view_binding) = view_uniforms.uniforms.binding() {
+    if let (Some(view_buffer), Some(view_binding)) = (
+        view_uniforms.uniforms.buffer(),
+        view_uniforms.uniforms.binding(),
+    ) {
         let mut batches: Vec<(Entity, GradientBatch)> = Vec::with_capacity(*previous_len);
 
         ui_meta.vertices.clear();
         ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "gradient_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&gradients_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
+        if ui_meta.view_bind_group.is_none() || *cached_view_buffer_id != Some(view_buffer.id()) {
+            ui_meta.view_bind_group = Some(render_device.create_bind_group(
+                "gradient_view_bind_group",
+                &pipeline_cache.get_bind_group_layout(&gradients_pipeline.view_layout),
+                &BindGroupEntries::single(view_binding),
+            ));
+            *cached_view_buffer_id = Some(view_buffer.id());
+        }
 
         // Buffer indexes
         let mut vertices_index = 0;

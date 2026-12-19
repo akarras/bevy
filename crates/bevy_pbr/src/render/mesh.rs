@@ -400,12 +400,7 @@ pub fn check_views_need_specialization(
         (tonemapping, dither),
         shadow_filter_method,
         ssao,
-        (
-            normal_prepass,
-            sampled_depth_prepass,
-            motion_vector_prepass,
-            deferred_prepass,
-        ),
+        (normal_prepass, sampled_depth_prepass, motion_vector_prepass, deferred_prepass),
         transmission,
         temporal_jitter,
         projection,
@@ -2783,8 +2778,7 @@ pub fn collect_meshes_for_gpu_building(
                                 previous_input_buffer.push(PreviousMeshInputUniform {
                                     world_from_local: previous_world_from_local,
                                 });
-                            prepared.mesh_input_uniform.previous_input_index =
-                                previous_input_index;
+                            prepared.mesh_input_uniform.previous_input_index = previous_input_index;
 
                             current_input_buffer
                                 .set(current_uniform_index, prepared.mesh_input_uniform);
@@ -4127,6 +4121,30 @@ impl SpecializedMeshPipeline for MeshPipeline {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BufferBindingKey {
+    id: BufferId,
+    offset: u64,
+    size: Option<core::num::NonZero<u64>>,
+}
+
+impl BufferBindingKey {
+    fn from_resource(id: BufferId, resource: &BindingResource<'_>) -> Self {
+        match resource {
+            BindingResource::Buffer(binding) => Self {
+                id,
+                offset: binding.offset,
+                size: binding.size,
+            },
+            _ => Self {
+                id,
+                offset: 0,
+                size: None,
+            },
+        }
+    }
+}
+
 /// The bind groups for meshes currently loaded.
 ///
 /// If GPU mesh preprocessing isn't in use, these are global to the scene. If
@@ -4134,8 +4152,20 @@ impl SpecializedMeshPipeline for MeshPipeline {
 pub struct MeshPhaseBindGroups {
     /// Map metadata slab id to model-only bind group.
     model_only: HashMap<MeshSlabId, BindGroup>,
+    /// Cache keys for `model_only` bind groups so unchanged slabs reuse their `BindGroup`.
+    model_only_keys: HashMap<MeshSlabId, (BufferBindingKey, BufferId)>,
     /// Map metadata slab id to skinned bind group.
     skinned: HashMap<MeshSlabId, MeshBindGroupPair>,
+    /// Cache keys for `skinned` bind groups.
+    skinned_keys: HashMap<MeshSlabId, (BufferBindingKey, BufferId, BufferId, BufferId)>,
+    /// Alternate slot per slab so ping-ponging `SkinUniforms` `(current, prev)` hits the cache.
+    skinned_alt: HashMap<
+        MeshSlabId,
+        (
+            (BufferBindingKey, BufferId, BufferId, BufferId),
+            MeshBindGroupPair,
+        ),
+    >,
     /// Bind groups for meshes with morph targets.
     morph_targets: MeshMorphTargetBindGroups,
     lightmaps: HashMap<(MeshSlabId, LightmapSlabIndex), BindGroup>,
@@ -4209,7 +4239,10 @@ impl MeshPhaseBindGroups {
     pub fn new(render_device: &RenderDevice) -> MeshPhaseBindGroups {
         MeshPhaseBindGroups {
             model_only: HashMap::default(),
+            model_only_keys: HashMap::default(),
             skinned: HashMap::default(),
+            skinned_keys: HashMap::default(),
+            skinned_alt: HashMap::default(),
             morph_targets: if skins_use_uniform_buffers(&render_device.limits()) {
                 MeshMorphTargetBindGroups::Uniform(HashMap::default())
             } else {
@@ -4221,7 +4254,10 @@ impl MeshPhaseBindGroups {
 
     pub fn reset(&mut self) {
         self.model_only.clear();
+        self.model_only_keys.clear();
         self.skinned.clear();
+        self.skinned_keys.clear();
+        self.skinned_alt.clear();
         self.morph_targets.clear();
         self.lightmaps.clear();
     }
@@ -4339,72 +4375,19 @@ pub fn prepare_mesh_bind_groups(
 ) {
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
-        && let Some(instance_data_binding) = cpu_batched_instance_buffer
-            .into_inner()
-            .instance_data_binding()
+        && let (Some(model_buffer_id), Some(instance_data_binding)) = (
+            cpu_batched_instance_buffer.buffer_id(),
+            cpu_batched_instance_buffer
+                .into_inner()
+                .instance_data_binding(),
+        )
     {
-        // Reuse allocations
-        let mut cpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
-            None | Some(MeshBindGroups::GpuPreprocessing(_)) => {
-                MeshPhaseBindGroups::new(&render_device)
-            }
-            Some(MeshBindGroups::CpuPreprocessing(cpu_preprocessing_mesh_bind_groups)) => {
-                core::mem::replace(
-                    cpu_preprocessing_mesh_bind_groups,
-                    MeshPhaseBindGroups::new(&render_device),
-                )
-            }
-        };
-        cpu_preprocessing_mesh_bind_groups.reset();
-
-        // In this path, we only have a single set of bind groups for all phases.
-        prepare_mesh_bind_groups_for_phase(
-            &mut cpu_preprocessing_mesh_bind_groups,
-            instance_data_binding,
-            &meshes,
-            &mesh_pipeline,
-            &render_device,
-            &pipeline_cache,
-            &skins_uniform,
-            &weights_uniform,
-            &mesh_allocator,
-            &render_morph_target_allocator,
-            &render_lightmaps,
-            &metadata_fallback_buffer,
-        );
-
-        commands.insert_resource(MeshBindGroups::CpuPreprocessing(
-            cpu_preprocessing_mesh_bind_groups,
-        ));
-        return;
-    }
-
-    // GPU mesh preprocessing path.
-    if let Some(gpu_batched_instance_buffers) = gpu_batched_instance_buffers {
-        // Reuse allocations
-        let mut gpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
-            None | Some(MeshBindGroups::CpuPreprocessing(_)) => TypeIdHashMap::default(),
-            Some(MeshBindGroups::GpuPreprocessing(gpu_preprocessing_mesh_bind_groups)) => {
-                core::mem::take(gpu_preprocessing_mesh_bind_groups)
-            }
-        };
-
-        // Loop over each phase.
-        for (phase_type_id, batched_phase_instance_buffers) in
-            &gpu_batched_instance_buffers.phase_instance_buffers
+        if let Some(MeshBindGroups::CpuPreprocessing(cpu_preprocessing_mesh_bind_groups)) =
+            mesh_bind_groups.as_deref_mut()
         {
-            let Some(instance_data_binding) =
-                batched_phase_instance_buffers.instance_data_binding()
-            else {
-                continue;
-            };
-            let groups = gpu_preprocessing_mesh_bind_groups
-                .entry(*phase_type_id)
-                .or_insert(MeshPhaseBindGroups::new(&render_device));
-            groups.reset();
-
             prepare_mesh_bind_groups_for_phase(
-                groups,
+                cpu_preprocessing_mesh_bind_groups,
+                model_buffer_id,
                 instance_data_binding,
                 &meshes,
                 &mesh_pipeline,
@@ -4417,17 +4400,92 @@ pub fn prepare_mesh_bind_groups(
                 &render_lightmaps,
                 &metadata_fallback_buffer,
             );
+        } else {
+            let mut cpu_preprocessing_mesh_bind_groups = MeshPhaseBindGroups::new(&render_device);
+            prepare_mesh_bind_groups_for_phase(
+                &mut cpu_preprocessing_mesh_bind_groups,
+                model_buffer_id,
+                instance_data_binding,
+                &meshes,
+                &mesh_pipeline,
+                &render_device,
+                &pipeline_cache,
+                &skins_uniform,
+                &weights_uniform,
+                &mesh_allocator,
+                &render_morph_target_allocator,
+                &render_lightmaps,
+                &metadata_fallback_buffer,
+            );
+            commands.insert_resource(MeshBindGroups::CpuPreprocessing(
+                cpu_preprocessing_mesh_bind_groups,
+            ));
         }
+        return;
+    }
 
-        commands.insert_resource(MeshBindGroups::GpuPreprocessing(
-            gpu_preprocessing_mesh_bind_groups,
-        ));
+    // GPU mesh preprocessing path.
+    if let Some(gpu_batched_instance_buffers) = gpu_batched_instance_buffers {
+        let prepare_all_phases =
+            |gpu_preprocessing_mesh_bind_groups: &mut TypeIdHashMap<MeshPhaseBindGroups>| {
+                gpu_preprocessing_mesh_bind_groups.retain(|phase_type_id, _| {
+                    gpu_batched_instance_buffers
+                        .phase_instance_buffers
+                        .contains_key(phase_type_id)
+                });
+
+                for (phase_type_id, batched_phase_instance_buffers) in
+                    &gpu_batched_instance_buffers.phase_instance_buffers
+                {
+                    let (Some(model_buffer_id), Some(instance_data_binding)) = (
+                        batched_phase_instance_buffers
+                            .data_buffer
+                            .buffer()
+                            .map(Buffer::id),
+                        batched_phase_instance_buffers.instance_data_binding(),
+                    ) else {
+                        continue;
+                    };
+                    let groups = gpu_preprocessing_mesh_bind_groups
+                        .entry(*phase_type_id)
+                        .or_insert_with(|| MeshPhaseBindGroups::new(&render_device));
+
+                    prepare_mesh_bind_groups_for_phase(
+                        groups,
+                        model_buffer_id,
+                        instance_data_binding,
+                        &meshes,
+                        &mesh_pipeline,
+                        &render_device,
+                        &pipeline_cache,
+                        &skins_uniform,
+                        &weights_uniform,
+                        &mesh_allocator,
+                        &render_morph_target_allocator,
+                        &render_lightmaps,
+                        &metadata_fallback_buffer,
+                    );
+                }
+            };
+
+        if let Some(MeshBindGroups::GpuPreprocessing(gpu_preprocessing_mesh_bind_groups)) =
+            mesh_bind_groups.as_deref_mut()
+        {
+            prepare_all_phases(gpu_preprocessing_mesh_bind_groups);
+        } else {
+            let mut gpu_preprocessing_mesh_bind_groups = TypeIdHashMap::default();
+            prepare_all_phases(&mut gpu_preprocessing_mesh_bind_groups);
+            commands.insert_resource(MeshBindGroups::GpuPreprocessing(
+                gpu_preprocessing_mesh_bind_groups,
+            ));
+        }
     }
 }
 
-/// Creates the per-mesh bind groups for each type of mesh, for a single phase.
+/// Creates or reuses the per-mesh bind groups for each type of mesh, for a single phase.
 fn prepare_mesh_bind_groups_for_phase(
     groups: &mut MeshPhaseBindGroups,
+    model_buffer_id: BufferId,
     model: BindingResource,
     meshes: &RenderAssets<RenderMesh>,
     mesh_pipeline: &MeshPipeline,
@@ -4441,39 +4499,92 @@ fn prepare_mesh_bind_groups_for_phase(
     metadata_fallback_buffer: &MeshMetadataFallbackBuffer,
 ) {
     let layouts = &mesh_pipeline.mesh_layouts;
+    let model_key = BufferBindingKey::from_resource(model_buffer_id, &model);
 
-    for metadata_slab_id in mesh_allocator.metadata_slabs() {
+    // Morph target and lightmap bind groups are rare; rebuild them when present.
+    groups.morph_targets.clear();
+    groups.lightmaps.clear();
+
+    let active_slabs: Vec<MeshSlabId> = mesh_allocator.metadata_slabs().collect();
+    groups
+        .model_only
+        .retain(|slab_id, _| active_slabs.contains(slab_id));
+    groups
+        .model_only_keys
+        .retain(|slab_id, _| active_slabs.contains(slab_id));
+    groups
+        .skinned
+        .retain(|slab_id, _| active_slabs.contains(slab_id));
+    groups
+        .skinned_keys
+        .retain(|slab_id, _| active_slabs.contains(slab_id));
+    groups
+        .skinned_alt
+        .retain(|slab_id, _| active_slabs.contains(slab_id));
+
+    for &metadata_slab_id in &active_slabs {
         let metadata_buffer = mesh_allocator
             .buffer_for_slab(metadata_slab_id)
             .unwrap_or(&metadata_fallback_buffer.buffer);
-        groups.model_only.insert(
-            metadata_slab_id,
-            layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
-        );
+        let model_only_key = (model_key, metadata_buffer.id());
+        if groups.model_only_keys.get(&metadata_slab_id) != Some(&model_only_key) {
+            groups.model_only.insert(
+                metadata_slab_id,
+                layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
+            );
+            groups
+                .model_only_keys
+                .insert(metadata_slab_id, model_only_key);
+        }
 
-        // Create the skinned mesh bind group with the current and previous buffers
-        // (the latter being for motion vector computation).
+        // Create or reuse the skinned mesh bind group with the current and previous buffers
+        // (the latter being for motion vector computation). Use a 1-slot alternate cache so
+        // frame-to-frame `(current, prev)` buffer ping-ponging hits the cache every frame.
         let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
-        groups.skinned.insert(
-            metadata_slab_id,
-            MeshBindGroupPair {
-                motion_vectors: layouts.skinned_motion(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                    prev_skin,
-                ),
-                no_motion_vectors: layouts.skinned(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                ),
-            },
-        );
+        let skinned_key = (model_key, metadata_buffer.id(), skin.id(), prev_skin.id());
+        if groups.skinned_keys.get(&metadata_slab_id) != Some(&skinned_key) {
+            if groups
+                .skinned_alt
+                .get(&metadata_slab_id)
+                .is_some_and(|(alt_key, _)| *alt_key == skinned_key)
+            {
+                let (alt_key, alt_pair) = groups.skinned_alt.remove(&metadata_slab_id).unwrap();
+                if let (Some(old_key), Some(old_pair)) = (
+                    groups.skinned_keys.insert(metadata_slab_id, alt_key),
+                    groups.skinned.insert(metadata_slab_id, alt_pair),
+                ) {
+                    groups
+                        .skinned_alt
+                        .insert(metadata_slab_id, (old_key, old_pair));
+                }
+            } else {
+                let new_pair = MeshBindGroupPair {
+                    motion_vectors: layouts.skinned_motion(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                        prev_skin,
+                    ),
+                    no_motion_vectors: layouts.skinned(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                    ),
+                };
+                if let (Some(old_key), Some(old_pair)) = (
+                    groups.skinned_keys.insert(metadata_slab_id, skinned_key),
+                    groups.skinned.insert(metadata_slab_id, new_pair),
+                ) {
+                    groups
+                        .skinned_alt
+                        .insert(metadata_slab_id, (old_key, old_pair));
+                }
+            }
+        }
 
         // Create the morphed bind groups with storage buffers.
         if weights_uniform.current_buffer.buffer().is_some() {
