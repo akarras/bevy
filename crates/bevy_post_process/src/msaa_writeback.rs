@@ -5,7 +5,7 @@ use bevy_core_pipeline::{
     blit::{BlitPipeline, BlitPipelineKey},
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
 };
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
@@ -36,12 +36,16 @@ impl Plugin for MsaaWritebackPlugin {
 }
 
 pub(crate) fn msaa_writeback(
-    view: ViewQuery<(&ViewTarget, &MsaaWritebackBlitPipeline, &Msaa)>,
+    view: ViewQuery<(Entity, &ViewTarget, &MsaaWritebackBlitPipeline, &Msaa)>,
+    writeback_views: Query<(), With<MsaaWritebackBlitPipeline>>,
     blit_pipeline: Res<BlitPipeline>,
     pipeline_cache: Res<PipelineCache>,
+    mut cache: Local<EntityHashMap<[Option<(TextureViewId, BindGroup)>; 2]>>,
     mut ctx: RenderContext,
 ) {
-    let (target, blit_pipeline_id, msaa) = view.into_inner();
+    let (view_entity, target, blit_pipeline_id, msaa) = view.into_inner();
+
+    cache.retain(|entity, _| writeback_views.contains(*entity));
 
     if *msaa == Msaa::Off {
         return;
@@ -77,8 +81,24 @@ pub(crate) fn msaa_writeback(
         multiview_mask: None,
     };
 
-    let bind_group =
-        blit_pipeline.create_bind_group(ctx.render_device(), post_process.source, &pipeline_cache);
+    let source_id = post_process.source.id();
+    let slots = cache.entry(view_entity).or_default();
+    let bind_group = if let Some(bind_group) = slots.iter().find_map(|slot| {
+        slot.as_ref()
+            .filter(|(id, _)| *id == source_id)
+            .map(|(_, bg)| bg)
+    }) {
+        bind_group.clone()
+    } else {
+        let bind_group = blit_pipeline.create_bind_group(
+            ctx.render_device(),
+            post_process.source,
+            &pipeline_cache,
+        );
+        slots[1] = slots[0].take();
+        slots[0] = Some((source_id, bind_group.clone()));
+        bind_group
+    };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

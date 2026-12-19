@@ -39,7 +39,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         binding_types, BindGroupLayoutEntryBuilder, Buffer, BufferUsages, RawBufferVec, Sampler,
-        SamplerBindingType, ShaderType, TextureSampleType, TextureView,
+        SamplerBindingType, ShaderType, TextureSampleType, TextureView, TextureViewId,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     settings::WgpuFeatures,
@@ -158,6 +158,7 @@ pub(crate) struct RenderViewClusteredDecalBindGroupEntries<'a> {
     /// The list of textures, corresponding to
     /// `mesh_view_bindings::decal_textures` in the shader.
     pub(crate) texture_views: Vec<&'a <TextureView as Deref>::Target>,
+    pub(crate) texture_view_ids: Vec<TextureViewId>,
     /// The sampler that the shader uses to sample decals, corresponding to
     /// `mesh_view_bindings::decal_sampler` in the shader.
     pub(crate) sampler: &'a Sampler,
@@ -499,11 +500,21 @@ impl<'a> RenderViewClusteredDecalBindGroupEntries<'a> {
         };
 
         // Gather up the decal textures.
-        let mut texture_views = vec![];
+        let mut texture_views =
+            Vec::with_capacity(render_decals.binding_index_to_textures.len().max(1));
+        let mut texture_view_ids =
+            Vec::with_capacity(render_decals.binding_index_to_textures.len().max(1));
+        let fallback_d2_id = fallback_image.d2.texture_view.id();
         for image_id in &render_decals.binding_index_to_textures {
             match images.get(*image_id) {
-                None => texture_views.push(&*fallback_image.d2.texture_view),
-                Some(gpu_image) => texture_views.push(&*gpu_image.texture_view),
+                None => {
+                    texture_views.push(&*fallback_image.d2.texture_view);
+                    texture_view_ids.push(fallback_d2_id);
+                }
+                Some(gpu_image) => {
+                    texture_views.push(&*gpu_image.texture_view);
+                    texture_view_ids.push(gpu_image.texture_view.id());
+                }
             }
         }
 
@@ -516,14 +527,17 @@ impl<'a> RenderViewClusteredDecalBindGroupEntries<'a> {
             let max_view_decals = max_view_decals(render_device);
             while texture_views.len() < max_view_decals as usize {
                 texture_views.push(&*fallback_image.d2.texture_view);
+                texture_view_ids.push(fallback_d2_id);
             }
         } else if texture_views.is_empty() {
             texture_views.push(&*fallback_image.d2.texture_view);
+            texture_view_ids.push(fallback_d2_id);
         }
 
         Some(RenderViewClusteredDecalBindGroupEntries {
             decals: decals_buffer.buffer()?,
             texture_views,
+            texture_view_ids,
             sampler,
         })
     }

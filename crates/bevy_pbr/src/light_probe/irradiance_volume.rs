@@ -139,7 +139,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         binding_types, BindGroupLayoutEntryBuilder, Sampler, SamplerBindingType, TextureSampleType,
-        TextureView,
+        TextureView, TextureViewId,
     },
     renderer::{RenderAdapter, RenderDevice},
     texture::{FallbackImage, GpuImage},
@@ -176,6 +176,7 @@ pub(crate) enum RenderViewIrradianceVolumeBindGroupEntries<'a> {
         /// This is a vector of `wgpu::TextureView`s. But we don't want to import
         /// `wgpu` in this crate, so we refer to it indirectly like this.
         texture_views: Vec<&'a <TextureView as Deref>::Target>,
+        texture_view_ids: Vec<TextureViewId>,
 
         /// A sampler used to sample voxels of the irradiance volumes.
         sampler: &'a Sampler,
@@ -215,13 +216,15 @@ impl<'a> RenderViewIrradianceVolumeBindGroupEntries<'a> {
         images: &'a RenderAssets<GpuImage>,
         fallback_image: &'a FallbackImage,
     ) -> RenderViewIrradianceVolumeBindGroupEntries<'a> {
-        let mut texture_views = vec![];
+        let mut texture_views = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
+        let mut texture_view_ids = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
         let mut sampler = None;
 
         if let Some(irradiance_volumes) = render_view_irradiance_volumes {
             for &cubemap_id in &irradiance_volumes.binding_index_to_textures {
                 add_cubemap_texture_view(
                     &mut texture_views,
+                    &mut texture_view_ids,
                     &mut sampler,
                     cubemap_id,
                     images,
@@ -233,9 +236,11 @@ impl<'a> RenderViewIrradianceVolumeBindGroupEntries<'a> {
         // Pad out the bindings to the size of the binding array using fallback
         // textures. This is necessary on D3D12 and Metal.
         texture_views.resize(MAX_VIEW_LIGHT_PROBES, &*fallback_image.d3.texture_view);
+        texture_view_ids.resize(MAX_VIEW_LIGHT_PROBES, fallback_image.d3.texture_view.id());
 
         RenderViewIrradianceVolumeBindGroupEntries::Multiple {
             texture_views,
+            texture_view_ids,
             sampler: sampler.unwrap_or(&fallback_image.d3.sampler),
         }
     }

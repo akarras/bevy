@@ -56,7 +56,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         binding_types, BindGroupLayoutEntryBuilder, Sampler, SamplerBindingType, TextureSampleType,
-        TextureView,
+        TextureView, TextureViewId,
     },
     renderer::{RenderAdapter, RenderDevice},
     texture::{FallbackImage, GpuImage},
@@ -111,9 +111,11 @@ pub(crate) enum RenderViewEnvironmentMapBindGroupEntries<'a> {
         /// This is a vector of `wgpu::TextureView`s. But we don't want to import
         /// `wgpu` in this crate, so we refer to it indirectly like this.
         diffuse_texture_views: Vec<&'a <TextureView as Deref>::Target>,
+        diffuse_texture_view_ids: Vec<TextureViewId>,
 
         /// As above, but for specular cubemaps.
         specular_texture_views: Vec<&'a <TextureView as Deref>::Target>,
+        specular_texture_view_ids: Vec<TextureViewId>,
 
         /// The sampler used to sample elements of both `diffuse_texture_views` and
         /// `specular_texture_views`.
@@ -184,14 +186,17 @@ impl<'a> RenderViewEnvironmentMapBindGroupEntries<'a> {
     ) -> RenderViewEnvironmentMapBindGroupEntries<'a> {
         if binding_arrays_are_usable(render_device, render_adapter) {
             // Initialize the diffuse and specular texture views with the fallback texture.
-            let mut diffuse_texture_views = vec![];
-            let mut specular_texture_views = vec![];
+            let mut diffuse_texture_views = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
+            let mut diffuse_texture_view_ids = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
+            let mut specular_texture_views = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
+            let mut specular_texture_view_ids = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
             let mut sampler = None;
 
             if let Some(environment_maps) = render_view_environment_maps {
                 for &cubemap_id in &environment_maps.binding_index_to_textures {
                     add_cubemap_texture_view(
                         &mut diffuse_texture_views,
+                        &mut diffuse_texture_view_ids,
                         &mut sampler,
                         cubemap_id.diffuse,
                         images,
@@ -199,6 +204,7 @@ impl<'a> RenderViewEnvironmentMapBindGroupEntries<'a> {
                     );
                     add_cubemap_texture_view(
                         &mut specular_texture_views,
+                        &mut specular_texture_view_ids,
                         &mut sampler,
                         cubemap_id.specular,
                         images,
@@ -209,13 +215,18 @@ impl<'a> RenderViewEnvironmentMapBindGroupEntries<'a> {
 
             // Pad out the bindings to the size of the binding array using fallback
             // textures. This is necessary on D3D12 and Metal.
+            let fallback_cube_id = fallback_image.cube.texture_view.id();
             diffuse_texture_views.resize(MAX_VIEW_LIGHT_PROBES, &*fallback_image.cube.texture_view);
+            diffuse_texture_view_ids.resize(MAX_VIEW_LIGHT_PROBES, fallback_cube_id);
             specular_texture_views
                 .resize(MAX_VIEW_LIGHT_PROBES, &*fallback_image.cube.texture_view);
+            specular_texture_view_ids.resize(MAX_VIEW_LIGHT_PROBES, fallback_cube_id);
 
             return RenderViewEnvironmentMapBindGroupEntries::Multiple {
                 diffuse_texture_views,
+                diffuse_texture_view_ids,
                 specular_texture_views,
+                specular_texture_view_ids,
                 sampler: sampler.unwrap_or(&fallback_image.cube.sampler),
             };
         }

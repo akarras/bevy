@@ -17,7 +17,7 @@ use bevy_core_pipeline::{
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
     tonemapping::tonemapping,
 };
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_math::{ops, AspectRatio, UVec2, UVec4, Vec4};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -99,6 +99,7 @@ impl Plugin for BloomPlugin {
 
 pub fn bloom(
     view: ViewQuery<(
+        Entity,
         &ExtractedCamera,
         &ViewTarget,
         &BloomTexture,
@@ -108,12 +109,17 @@ pub fn bloom(
         &UpsamplingPipelineIds,
         &BloomDownsamplingPipelineIds,
     )>,
+    bloom_views: Query<(), With<BloomBindGroups>>,
     downsampling_pipeline_res: Res<BloomDownsamplingPipeline>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
+    mut first_bind_group_cache: Local<
+        EntityHashMap<[Option<((TextureViewId, SamplerId, BufferId), BindGroup)>; 2]>,
+    >,
     mut ctx: RenderContext,
 ) {
     let (
+        view_entity,
         camera,
         view_target,
         bloom_texture,
@@ -124,17 +130,21 @@ pub fn bloom(
         downsampling_pipeline_ids,
     ) = view.into_inner();
 
+    first_bind_group_cache.retain(|entity, _| bloom_views.contains(*entity));
+
     if bloom_settings.intensity == 0.0 || !camera.hdr {
         return;
     }
 
     let (
+        Some(uniforms_buffer),
         Some(uniforms_binding),
         Some(downsampling_first_pipeline),
         Some(downsampling_pipeline),
         Some(upsampling_pipeline),
         Some(upsampling_final_pipeline),
     ) = (
+        uniforms.buffer(),
         uniforms.binding(),
         pipeline_cache.get_render_pipeline(downsampling_pipeline_ids.first),
         pipeline_cache.get_render_pipeline(downsampling_pipeline_ids.main),
@@ -148,16 +158,34 @@ pub fn bloom(
     let view_texture = view_target.main_texture_view();
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
-    // Create the first downsampling bind group (reads from main texture)
-    let downsampling_first_bind_group = ctx.render_device().create_bind_group(
-        "bloom_downsampling_first_bind_group",
-        &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
-        &BindGroupEntries::sequential((
-            view_texture,
-            &bind_groups.sampler,
-            uniforms_binding.clone(),
-        )),
+    // Reuse the first downsampling bind group across frames (2-slot cache handles
+    // `ViewTarget` main texture ping-ponging without recreating bind groups).
+    let first_key = (
+        view_texture.id(),
+        bind_groups.sampler.id(),
+        uniforms_buffer.id(),
     );
+    let slots = first_bind_group_cache.entry(view_entity).or_default();
+    let downsampling_first_bind_group = if let Some(bind_group) = slots.iter().find_map(|slot| {
+        slot.as_ref()
+            .filter(|(k, _)| *k == first_key)
+            .map(|(_, bg)| bg)
+    }) {
+        bind_group.clone()
+    } else {
+        let bind_group = ctx.render_device().create_bind_group(
+            "bloom_downsampling_first_bind_group",
+            &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
+            &BindGroupEntries::sequential((
+                view_texture,
+                &bind_groups.sampler,
+                uniforms_binding.clone(),
+            )),
+        );
+        slots[1] = slots[0].take();
+        slots[0] = Some((first_key, bind_group.clone()));
+        bind_group
+    };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

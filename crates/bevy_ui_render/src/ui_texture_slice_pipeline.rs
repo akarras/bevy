@@ -499,6 +499,7 @@ pub fn prepare_ui_slices(
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
+    mut cached_view_buffer_id: Local<Option<BufferId>>,
 ) {
     // If an image has changed, the GpuImage has (probably) changed
     for event in &events.images {
@@ -513,16 +514,22 @@ pub fn prepare_ui_slices(
         };
     }
 
-    if let Some(view_binding) = view_uniforms.uniforms.binding() {
+    if let (Some(view_buffer), Some(view_binding)) = (
+        view_uniforms.uniforms.buffer(),
+        view_uniforms.uniforms.binding(),
+    ) {
         let mut batches: Vec<(Entity, UiTextureSlicerBatch)> = Vec::with_capacity(*previous_len);
 
         ui_meta.vertices.clear();
         ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "ui_texture_slice_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&texture_slicer_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
+        if ui_meta.view_bind_group.is_none() || *cached_view_buffer_id != Some(view_buffer.id()) {
+            ui_meta.view_bind_group = Some(render_device.create_bind_group(
+                "ui_texture_slice_view_bind_group",
+                &pipeline_cache.get_bind_group_layout(&texture_slicer_pipeline.view_layout),
+                &BindGroupEntries::single(view_binding),
+            ));
+            *cached_view_buffer_id = Some(view_buffer.id());
+        }
 
         // Buffer indexes
         let mut vertices_index = 0;

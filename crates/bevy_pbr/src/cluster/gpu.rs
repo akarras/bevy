@@ -59,7 +59,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::With,
+    query::{Has, With},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
     system::{Commands, Local, Query, Res, ResMut},
@@ -82,10 +82,10 @@ use bevy_render::{
         binding_types,
         encase::internal::{CreateFrom as _, Reader},
         BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer, BufferBindingType,
-        BufferDescriptor, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
-        CommandEncoder, ComputePassDescriptor, ComputePipeline, Extent3d, IndexFormat, LoadOp,
-        MapMode, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-        RenderPipeline, ShaderStages, ShaderType, SpecializedComputePipeline,
+        BufferDescriptor, BufferId, BufferInitDescriptor, BufferUsages, ColorTargetState,
+        ColorWrites, CommandEncoder, ComputePassDescriptor, ComputePipeline, Extent3d, IndexFormat,
+        LoadOp, MapMode, Operations, PipelineCache, RenderPassColorAttachment,
+        RenderPassDescriptor, RenderPipeline, ShaderStages, ShaderType, SpecializedComputePipeline,
         SpecializedComputePipelines, SpecializedRenderPipeline, SpecializedRenderPipelines,
         StorageBuffer, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
         UninitBufferVec, VertexAttribute, VertexStepMode,
@@ -859,7 +859,11 @@ fn cluster_on_gpu(
         return;
     };
 
-    dirty_views.retain(|entity| render_view_clustering_readback_data.views.contains_key(entity));
+    dirty_views.retain(|entity| {
+        render_view_clustering_readback_data
+            .views
+            .contains_key(entity)
+    });
 
     let metadata = view_gpu_clustering_buffers.cluster_metadata_buffer.get();
     let clusterable_object_count = metadata.clustered_light_count
@@ -878,7 +882,9 @@ fn cluster_on_gpu(
             } = &view_cluster_bindings.buffers
                 && let Some(buffer) = cluster_offsets_and_counts.buffer()
             {
-                render_context.command_encoder().clear_buffer(buffer, 0, None);
+                render_context
+                    .command_encoder()
+                    .clear_buffer(buffer, 0, None);
             }
             if let Ok(mut data) = view_clustering_readback_data.lock() {
                 data.last_frame_statistics = Some(ViewClusteringLastFrameStatistics {
@@ -1235,11 +1241,30 @@ fn cluster_on_gpu(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClusteringBindGroupKey {
+    z_slices: BufferId,
+    cluster_metadata: BufferId,
+    scratchpad: BufferId,
+    index_lists: BufferId,
+    offsets_and_counts: BufferId,
+    clustered_lights: BufferId,
+    light_probes: BufferId,
+    decals: BufferId,
+    lights: BufferId,
+    view: BufferId,
+}
+
 /// Prepares bind groups for each of the shaders involved in GPU clustering.
 fn prepare_clustering_bind_groups(
     mut commands: Commands,
     views_query: Query<
-        (Entity, &ViewGpuClusteringBuffers, &ViewClusterBindings),
+        (
+            Entity,
+            &ViewGpuClusteringBuffers,
+            &ViewClusterBindings,
+            Has<ViewClusteringBindGroups>,
+        ),
         With<ExtractedView>,
     >,
     render_device: Res<RenderDevice>,
@@ -1252,28 +1277,43 @@ fn prepare_clustering_bind_groups(
     decals_buffer: Res<DecalsBuffer>,
     light_meta: Res<LightMeta>,
     view_uniforms: Res<ViewUniforms>,
+    mut cache: Local<bevy_ecs::entity::EntityHashMap<ClusteringBindGroupKey>>,
 ) {
+    cache.retain(|entity, _| views_query.contains(*entity));
+
     let (
+        Some(gpu_clustered_lights_id),
         Some(gpu_clustered_lights_binding),
+        Some(light_probes_id),
         Some(light_probes_binding),
         Some(decals_buffer),
+        Some(lights_id),
         Some(lights_binding),
+        Some(view_id),
         Some(view_binding),
     ) = (
         global_clusterable_object_meta
             .gpu_clustered_lights
+            .buffer_id(),
+        global_clusterable_object_meta
+            .gpu_clustered_lights
             .binding(),
+        light_probes_buffer.buffer().map(Buffer::id),
         light_probes_buffer.binding(),
         decals_buffer.buffer(),
+        light_meta.view_gpu_lights.buffer().map(Buffer::id),
         light_meta.view_gpu_lights.binding(),
+        view_uniforms.uniforms.buffer().map(Buffer::id),
         view_uniforms.uniforms.binding(),
     )
     else {
         return;
     };
 
-    // Create separate bind groups for each view.
-    for (view_entity, view_gpu_clustering_buffers, view_cluster_bindings) in &views_query {
+    // Create separate bind groups for each view when any bound buffer ID changes.
+    for (view_entity, view_gpu_clustering_buffers, view_cluster_bindings, has_bind_groups) in
+        &views_query
+    {
         let ViewClusterBuffers::Storage {
             clusterable_object_index_lists: ref maybe_clusterable_object_index_lists,
             cluster_offsets_and_counts: ref maybe_cluster_offsets_and_counts,
@@ -1300,6 +1340,23 @@ fn prepare_clustering_bind_groups(
         else {
             continue;
         };
+
+        let key = ClusteringBindGroupKey {
+            z_slices: z_slices_buffer.id(),
+            cluster_metadata: cluster_metadata_buffer.id(),
+            scratchpad: scratchpad_offsets_and_counts_buffer.id(),
+            index_lists: clusterable_object_index_lists.id(),
+            offsets_and_counts: cluster_offsets_and_counts.id(),
+            clustered_lights: gpu_clustered_lights_id,
+            light_probes: light_probes_id,
+            decals: decals_buffer.id(),
+            lights: lights_id,
+            view: view_id,
+        };
+        if has_bind_groups && cache.get(&view_entity) == Some(&key) {
+            continue;
+        }
+        cache.insert(view_entity, key);
 
         let clustering_bind_group_entries_z_slicing_pass = [
             // @group(0) @binding(0) var<storage, read_write>
@@ -1732,10 +1789,8 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         };
         // Light textures share the decal buffer but aren't clusterable objects.
         let decal_count = render_clustered_decals.clusterable_decal_count() as u32;
-        let total_clusterable_objects = clustered_light_count
-            + reflection_probe_count
-            + irradiance_volume_count
-            + decal_count;
+        let total_clusterable_objects =
+            clustered_light_count + reflection_probe_count + irradiance_volume_count + decal_count;
 
         let new_metadata = ClusterMetadata {
             indirect_draw_params: ClusterRasterIndirectDrawParams {

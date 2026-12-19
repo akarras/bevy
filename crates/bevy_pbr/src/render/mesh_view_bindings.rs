@@ -15,10 +15,10 @@ use bevy_core_pipeline::{
 };
 use bevy_ecs::{
     component::Component,
-    entity::Entity,
+    entity::{Entity, EntityHashMap},
     query::Has,
     resource::Resource,
-    system::{Commands, Query, Res},
+    system::{Commands, Local, Query, Res},
     world::{FromWorld, World},
 };
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
@@ -645,6 +645,29 @@ pub struct MeshViewBindGroup {
     pub empty: BindGroup,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundResourceId {
+    Buffer(BufferId),
+    TextureView(TextureViewId),
+    Sampler(SamplerId),
+}
+
+struct CachedMeshViewBindGroup {
+    layout_key: MeshPipelineViewLayoutKey,
+    main_resources: Vec<(u32, BoundResourceId)>,
+    binding_array_resources: Vec<(u32, BoundResourceId)>,
+    main: BindGroup,
+    binding_array: BindGroup,
+}
+
+#[derive(Default)]
+pub struct MeshViewBindGroupCache {
+    empty: Option<BindGroup>,
+    views: EntityHashMap<CachedMeshViewBindGroup>,
+    main_resources_scratch: Vec<(u32, BoundResourceId)>,
+    binding_array_resources_scratch: Vec<(u32, BoundResourceId)>,
+}
+
 pub fn prepare_mesh_view_bind_groups(
     mut commands: Commands,
     (render_device, pipeline_cache, render_adapter): (
@@ -660,8 +683,8 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FogMeta>,
         Res<ViewUniforms>,
     ),
-    views: Query<(
-        Entity,
+    mut views: Query<(
+        (Entity, Option<&mut MeshViewBindGroup>),
         Option<&ExtractedCamera>,
         &ViewShadowBindings,
         &ViewClusterBindings,
@@ -693,10 +716,13 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FallbackImage>,
         Res<FallbackImageZero>,
     ),
-    globals_buffer: Res<GlobalsBuffer>,
-    tonemapping_luts: Res<TonemappingLuts>,
-    light_probes_buffer: Res<LightProbesBuffer>,
-    visibility_ranges: Res<RenderVisibilityRanges>,
+    (globals_buffer, tonemapping_luts, light_probes_buffer, visibility_ranges, linear_sampler): (
+        Res<GlobalsBuffer>,
+        Res<TonemappingLuts>,
+        Res<LightProbesBuffer>,
+        Res<RenderVisibilityRanges>,
+        Res<LinearSampler>,
+    ),
     (ssr_buffer, contact_shadows_buffer, oit_buffers): (
         Res<ScreenSpaceReflectionsBuffer>,
         Res<ContactShadowsBuffer>,
@@ -709,13 +735,15 @@ pub fn prepare_mesh_view_bind_groups(
         Res<AreaLightLuts>,
         Res<DfgLut>,
     ),
-    linear_sampler: Res<LinearSampler>,
+    mut bind_group_cache: Local<MeshViewBindGroupCache>,
     // TODO: Figure out how to reuse the memory. `BindGroupEntry` is non-send on wasm with atomics.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))] mut entries_cache: Local<
+        Vec<BindGroupEntry>,
+    >,
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-    mut entries_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-    mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
+    mut entries_binding_array_cache: Local<Vec<BindGroupEntry>>,
 ) {
+    let bind_group_cache = &mut *bind_group_cache;
     if let (
         Some(view_binding),
         Some(light_binding),
@@ -733,8 +761,20 @@ pub fn prepare_mesh_view_bind_groups(
         light_probes_buffer.binding(),
         visibility_ranges.buffer().buffer(),
     ) {
+        let view_buffer_id = view_uniforms.uniforms.buffer().unwrap().id();
+        let light_buffer_id = light_meta.view_gpu_lights.buffer().unwrap().id();
+        let clusterable_objects_buffer_id = global_clusterable_object_meta
+            .gpu_clustered_lights
+            .buffer_id()
+            .unwrap();
+        let globals_buffer_id = globals_buffer.buffer.buffer().unwrap().id();
+        let light_probes_buffer_id = light_probes_buffer.buffer().unwrap().id();
+        let visibility_ranges_buffer_id = visibility_ranges_buffer.id();
+        let shadow_sampler_id = shadow_samplers.shadow_comparison_sampler.id();
+        let linear_sampler_id = linear_sampler.0.id();
+
         for (
-            entity,
+            (entity, existing_bind_group),
             camera,
             shadow_bindings,
             cluster_bindings,
@@ -757,7 +797,7 @@ pub fn prepare_mesh_view_bind_groups(
                 view_oit_settings_offset,
                 has_transmission,
             ),
-        ) in &views
+        ) in &mut views
         {
             let mut entries = DynamicBindGroupEntries::new();
             let mut entries_binding_array = DynamicBindGroupEntries::new();
@@ -774,6 +814,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|_| -> BindGroupEntry { unreachable!() })
                     .collect();
             }
+
+            bind_group_cache.main_resources_scratch.clear();
+            bind_group_cache.binding_array_resources_scratch.clear();
 
             let tonemap_in_shader = camera.is_some_and(|camera| camera.tonemap_in_shader);
             let mut layout_key = MeshPipelineViewLayoutKey::from(*msaa)
@@ -806,18 +849,68 @@ pub fn prepare_mesh_view_bind_groups(
                 ),
                 (LINEAR_SAMPLER_BINDING_INDEX, &linear_sampler.0),
             ));
+            bind_group_cache.main_resources_scratch.extend_from_slice(&[
+                (0, BoundResourceId::Buffer(view_buffer_id)),
+                (1, BoundResourceId::Buffer(light_buffer_id)),
+                (
+                    2,
+                    BoundResourceId::TextureView(
+                        shadow_bindings.point_light_depth_texture_view.id(),
+                    ),
+                ),
+                (3, BoundResourceId::Sampler(shadow_sampler_id)),
+                (
+                    4,
+                    BoundResourceId::TextureView(
+                        shadow_bindings.directional_light_depth_texture_view.id(),
+                    ),
+                ),
+                (5, BoundResourceId::Buffer(clusterable_objects_buffer_id)),
+                (
+                    6,
+                    BoundResourceId::Buffer(
+                        cluster_bindings
+                            .clusterable_object_index_lists_buffer_id()
+                            .unwrap(),
+                    ),
+                ),
+                (
+                    7,
+                    BoundResourceId::Buffer(
+                        cluster_bindings.offsets_and_counts_buffer_id().unwrap(),
+                    ),
+                ),
+                (8, BoundResourceId::Buffer(globals_buffer_id)),
+                (9, BoundResourceId::Buffer(light_probes_buffer_id)),
+                (
+                    VISIBILITY_RANGES_BINDING_INDEX,
+                    BoundResourceId::Buffer(visibility_ranges_buffer_id),
+                ),
+                (
+                    LINEAR_SAMPLER_BINDING_INDEX,
+                    BoundResourceId::Sampler(linear_sampler_id),
+                ),
+            ]);
 
             if let Some(view_fog_offset) = view_fog_offset {
                 layout_key |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
                 offsets.push(view_fog_offset.offset);
                 entries =
                     entries.extend_with_indices(((10, fog_meta.gpu_fogs.binding().unwrap()),));
+                bind_group_cache.main_resources_scratch.push((
+                    10,
+                    BoundResourceId::Buffer(fog_meta.gpu_fogs.buffer().unwrap().id()),
+                ));
             }
 
             if let Some(view_ssr_offset) = view_ssr_offset {
                 layout_key |= MeshPipelineViewLayoutKey::SCREEN_SPACE_REFLECTIONS;
                 offsets.push(**view_ssr_offset);
                 entries = entries.extend_with_indices(((12, ssr_buffer.binding().unwrap()),));
+                bind_group_cache.main_resources_scratch.push((
+                    12,
+                    BoundResourceId::Buffer(ssr_buffer.buffer().unwrap().id()),
+                ));
             }
 
             if let Some(view_contact_shadows_offset) = view_contact_shadows_offset {
@@ -825,6 +918,10 @@ pub fn prepare_mesh_view_bind_groups(
                 offsets.push(**view_contact_shadows_offset);
                 entries = entries
                     .extend_with_indices(((13, contact_shadows_buffer.0.binding().unwrap()),));
+                bind_group_cache.main_resources_scratch.push((
+                    13,
+                    BoundResourceId::Buffer(contact_shadows_buffer.0.buffer().unwrap().id()),
+                ));
             }
 
             if let Some(view_oit_settings_offset) = view_oit_settings_offset {
@@ -837,6 +934,28 @@ pub fn prepare_mesh_view_bind_groups(
                     (26, oit_buffers.heads.binding().unwrap()),
                     (27, oit_buffers.atomic_counter.binding().unwrap()),
                 ));
+                bind_group_cache.main_resources_scratch.extend_from_slice(&[
+                    (
+                        23,
+                        BoundResourceId::Buffer(oit_buffers.settings.buffer().unwrap().id()),
+                    ),
+                    (
+                        24,
+                        BoundResourceId::Buffer(oit_buffers.nodes_capacity.buffer().unwrap().id()),
+                    ),
+                    (
+                        25,
+                        BoundResourceId::Buffer(oit_buffers.nodes.buffer().unwrap().id()),
+                    ),
+                    (
+                        26,
+                        BoundResourceId::Buffer(oit_buffers.heads.buffer().unwrap().id()),
+                    ),
+                    (
+                        27,
+                        BoundResourceId::Buffer(oit_buffers.atomic_counter.buffer().unwrap().id()),
+                    ),
+                ]);
             }
 
             if has_atmosphere
@@ -849,6 +968,18 @@ pub fn prepare_mesh_view_bind_groups(
                     (28, &atmosphere_textures.transmittance_lut.default_view),
                     (29, atmosphere_buffer_binding),
                 ));
+                bind_group_cache.main_resources_scratch.extend_from_slice(&[
+                    (
+                        28,
+                        BoundResourceId::TextureView(
+                            atmosphere_textures.transmittance_lut.default_view.id(),
+                        ),
+                    ),
+                    (
+                        29,
+                        BoundResourceId::Buffer(atmosphere_buffer.buffer.buffer().unwrap().id()),
+                    ),
+                ]);
             }
 
             if cfg!(feature = "bluenoise_texture") {
@@ -858,6 +989,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .expect("STBN texture is added unconditionally with at least a placeholder")
                     .texture_view;
                 entries = entries.extend_with_indices(((30, stbn_view),));
+                bind_group_cache
+                    .main_resources_scratch
+                    .push((30, BoundResourceId::TextureView(stbn_view.id())));
             }
 
             if tonemap_in_shader {
@@ -868,6 +1002,16 @@ pub fn prepare_mesh_view_bind_groups(
                     (TONEMAPPING_LUT_TEXTURE_BINDING_INDEX, lut_bindings.0),
                     (TONEMAPPING_LUT_SAMPLER_BINDING_INDEX, lut_bindings.1),
                 ));
+                bind_group_cache.main_resources_scratch.extend_from_slice(&[
+                    (
+                        TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
+                        BoundResourceId::TextureView(lut_bindings.0.id()),
+                    ),
+                    (
+                        TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
+                        BoundResourceId::Sampler(lut_bindings.1.id()),
+                    ),
+                ]);
             }
 
             if let Some(ssao_resources) = ssao_resources {
@@ -876,6 +1020,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .screen_space_ambient_occlusion_texture
                     .default_view;
                 entries = entries.extend_with_indices(((14, ssao_view),));
+                bind_group_cache
+                    .main_resources_scratch
+                    .push((14, BoundResourceId::TextureView(ssao_view.id())));
             }
 
             if has_transmission {
@@ -884,6 +1031,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|transmission| &transmission.view)
                     .unwrap_or(&fallback_image_zero.texture_view);
                 entries = entries.extend_with_indices(((21, transmission_view),));
+                bind_group_cache
+                    .main_resources_scratch
+                    .push((21, BoundResourceId::TextureView(transmission_view.id())));
             }
 
             // When using WebGL, we can't have a multisampled texture with `TEXTURE_BINDING`
@@ -898,6 +1048,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .flat_map(|(b, i)| b.map(|b| (b, i)))
                 {
                     entries = entries.extend_with_indices(((index, binding),));
+                    bind_group_cache
+                        .main_resources_scratch
+                        .push((index, BoundResourceId::TextureView(binding.id())));
                 }
             };
 
@@ -908,6 +1061,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|img| &img.texture_view)
                     .unwrap_or(&fallback_image.d2_array.texture_view);
                 entries = entries.extend_with_indices(((31, ltc_view),));
+                bind_group_cache
+                    .main_resources_scratch
+                    .push((31, BoundResourceId::TextureView(ltc_view.id())));
             }
 
             // DFG LUT
@@ -917,6 +1073,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|img| &img.texture_view)
                     .unwrap_or(&fallback_image.d2.texture_view);
                 entries = entries.extend_with_indices(((32, dfg_view),));
+                bind_group_cache
+                    .main_resources_scratch
+                    .push((32, BoundResourceId::TextureView(dfg_view.id())));
             }
 
             let environment_map_bind_group_entries =
@@ -942,10 +1101,19 @@ pub fn prepare_mesh_view_bind_groups(
                         (1, specular_texture_view),
                         (2, sampler),
                     ));
+                    bind_group_cache
+                        .binding_array_resources_scratch
+                        .extend_from_slice(&[
+                            (0, BoundResourceId::TextureView(diffuse_texture_view.id())),
+                            (1, BoundResourceId::TextureView(specular_texture_view.id())),
+                            (2, BoundResourceId::Sampler(sampler.id())),
+                        ]);
                 }
                 Some(RenderViewEnvironmentMapBindGroupEntries::Multiple {
                     ref diffuse_texture_views,
+                    ref diffuse_texture_view_ids,
                     ref specular_texture_views,
+                    ref specular_texture_view_ids,
                     sampler,
                 }) => {
                     entries_binding_array = entries_binding_array.extend_with_indices((
@@ -953,6 +1121,19 @@ pub fn prepare_mesh_view_bind_groups(
                         (1, specular_texture_views.as_slice()),
                         (2, sampler),
                     ));
+                    bind_group_cache.binding_array_resources_scratch.extend(
+                        diffuse_texture_view_ids
+                            .iter()
+                            .map(|&id| (0, BoundResourceId::TextureView(id))),
+                    );
+                    bind_group_cache.binding_array_resources_scratch.extend(
+                        specular_texture_view_ids
+                            .iter()
+                            .map(|&id| (1, BoundResourceId::TextureView(id))),
+                    );
+                    bind_group_cache
+                        .binding_array_resources_scratch
+                        .push((2, BoundResourceId::Sampler(sampler.id())));
                 }
                 None => {}
             }
@@ -978,13 +1159,28 @@ pub fn prepare_mesh_view_bind_groups(
                 }) => {
                     entries_binding_array = entries_binding_array
                         .extend_with_indices(((3, texture_view), (4, sampler)));
+                    bind_group_cache
+                        .binding_array_resources_scratch
+                        .extend_from_slice(&[
+                            (3, BoundResourceId::TextureView(texture_view.id())),
+                            (4, BoundResourceId::Sampler(sampler.id())),
+                        ]);
                 }
                 Some(RenderViewIrradianceVolumeBindGroupEntries::Multiple {
                     ref texture_views,
+                    ref texture_view_ids,
                     sampler,
                 }) => {
                     entries_binding_array = entries_binding_array
                         .extend_with_indices(((3, texture_views.as_slice()), (4, sampler)));
+                    bind_group_cache.binding_array_resources_scratch.extend(
+                        texture_view_ids
+                            .iter()
+                            .map(|&id| (3, BoundResourceId::TextureView(id))),
+                    );
+                    bind_group_cache
+                        .binding_array_resources_scratch
+                        .push((4, BoundResourceId::Sampler(sampler.id())));
                 }
                 None => {}
             }
@@ -1018,27 +1214,128 @@ pub fn prepare_mesh_view_bind_groups(
                     // `clustered_decal_sampler`
                     (7, render_view_decal_bind_group_entries.sampler),
                 ));
+                bind_group_cache.binding_array_resources_scratch.push((
+                    5,
+                    BoundResourceId::Buffer(render_view_decal_bind_group_entries.decals.id()),
+                ));
+                bind_group_cache.binding_array_resources_scratch.extend(
+                    render_view_decal_bind_group_entries
+                        .texture_view_ids
+                        .iter()
+                        .map(|&id| (6, BoundResourceId::TextureView(id))),
+                );
+                bind_group_cache.binding_array_resources_scratch.push((
+                    7,
+                    BoundResourceId::Sampler(render_view_decal_bind_group_entries.sampler.id()),
+                ));
             }
 
-            let layout = mesh_pipeline.get_view_layout(layout_key);
-            commands.entity(entity).insert((MeshViewBindGroup {
-                main_offsets: offsets,
-                main: render_device.create_bind_group(
-                    "mesh_view_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&layout.main_layout),
-                    &entries,
+            let (main_hit, binding_array_hit) = match bind_group_cache.views.get(&entity) {
+                Some(cached) if cached.layout_key == layout_key => (
+                    cached.main_resources == bind_group_cache.main_resources_scratch,
+                    cached.binding_array_resources
+                        == bind_group_cache.binding_array_resources_scratch,
                 ),
-                binding_array: render_device.create_bind_group(
-                    "mesh_view_bind_group_binding_array",
-                    &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
-                    &entries_binding_array,
-                ),
-                empty: render_device.create_bind_group(
-                    "mesh_view_bind_group_empty",
-                    &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
-                    &[],
-                ),
-            },));
+                _ => (false, false),
+            };
+
+            let need_empty = bind_group_cache.empty.is_none();
+            if main_hit && binding_array_hit && !need_empty {
+                if let Some(mut existing) = existing_bind_group {
+                    if existing.main_offsets != offsets {
+                        existing.main_offsets = offsets;
+                    }
+                } else {
+                    let cached = &bind_group_cache.views[&entity];
+                    let empty = bind_group_cache.empty.as_ref().unwrap().clone();
+                    commands.entity(entity).insert((MeshViewBindGroup {
+                        main_offsets: offsets,
+                        main: cached.main.clone(),
+                        binding_array: cached.binding_array.clone(),
+                        empty,
+                    },));
+                }
+            } else {
+                let layout = mesh_pipeline.get_view_layout(layout_key);
+                let empty = bind_group_cache
+                    .empty
+                    .get_or_insert_with(|| {
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group_empty",
+                            &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
+                            &[],
+                        )
+                    })
+                    .clone();
+
+                let (main, binding_array) = match bind_group_cache.views.get_mut(&entity) {
+                    Some(cached) => {
+                        cached.layout_key = layout_key;
+                        if !main_hit {
+                            cached.main = render_device.create_bind_group(
+                                "mesh_view_bind_group",
+                                &pipeline_cache.get_bind_group_layout(&layout.main_layout),
+                                &entries,
+                            );
+                            cached.main_resources.clear();
+                            cached
+                                .main_resources
+                                .extend_from_slice(&bind_group_cache.main_resources_scratch);
+                        }
+                        if !binding_array_hit {
+                            cached.binding_array = render_device.create_bind_group(
+                                "mesh_view_bind_group_binding_array",
+                                &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
+                                &entries_binding_array,
+                            );
+                            cached.binding_array_resources.clear();
+                            cached.binding_array_resources.extend_from_slice(
+                                &bind_group_cache.binding_array_resources_scratch,
+                            );
+                        }
+                        (cached.main.clone(), cached.binding_array.clone())
+                    }
+                    None => {
+                        let main = render_device.create_bind_group(
+                            "mesh_view_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layout.main_layout),
+                            &entries,
+                        );
+                        let binding_array = render_device.create_bind_group(
+                            "mesh_view_bind_group_binding_array",
+                            &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
+                            &entries_binding_array,
+                        );
+                        bind_group_cache.views.insert(
+                            entity,
+                            CachedMeshViewBindGroup {
+                                layout_key,
+                                main_resources: bind_group_cache.main_resources_scratch.clone(),
+                                binding_array_resources: bind_group_cache
+                                    .binding_array_resources_scratch
+                                    .clone(),
+                                main: main.clone(),
+                                binding_array: binding_array.clone(),
+                            },
+                        );
+                        (main, binding_array)
+                    }
+                };
+
+                if let Some(mut existing) = existing_bind_group {
+                    existing.main_offsets = offsets;
+                    existing.main = main;
+                    existing.binding_array = binding_array;
+                    existing.empty = empty;
+                } else {
+                    commands.entity(entity).insert((MeshViewBindGroup {
+                        main_offsets: offsets,
+                        main,
+                        binding_array,
+                        empty,
+                    },));
+                }
+            }
 
             #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
             {
@@ -1056,5 +1353,9 @@ pub fn prepare_mesh_view_bind_groups(
                     .collect();
             }
         }
+
+        bind_group_cache
+            .views
+            .retain(|entity, _| views.contains(*entity));
     }
 }

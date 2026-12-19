@@ -12,8 +12,8 @@ use bevy_light::{
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        BindingResource, Buffer, BufferBindingType, BufferId, BufferUsages, DownlevelFlags,
+        RawBufferVec, ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -333,6 +333,10 @@ impl GpuClusteredLights {
 
     pub fn binding(&self) -> Option<BindingResource<'_>> {
         self.data.binding()
+    }
+
+    pub fn buffer_id(&self) -> Option<BufferId> {
+        self.data.buffer().map(Buffer::id)
     }
 
     pub fn min_size(buffer_binding_type: BufferBindingType) -> NonZero<u64> {
@@ -785,6 +789,32 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts,
                 ..
             } => cluster_offsets_and_counts.binding(),
+        }
+    }
+
+    pub fn clusterable_object_index_lists_buffer_id(&self) -> Option<BufferId> {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform {
+                clusterable_object_index_lists,
+                ..
+            } => clusterable_object_index_lists.buffer().map(Buffer::id),
+            ViewClusterBuffers::Storage {
+                clusterable_object_index_lists,
+                ..
+            } => clusterable_object_index_lists.buffer().map(Buffer::id),
+        }
+    }
+
+    pub fn offsets_and_counts_buffer_id(&self) -> Option<BufferId> {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform {
+                cluster_offsets_and_counts,
+                ..
+            } => cluster_offsets_and_counts.buffer().map(Buffer::id),
+            ViewClusterBuffers::Storage {
+                cluster_offsets_and_counts,
+                ..
+            } => cluster_offsets_and_counts.buffer().map(Buffer::id),
         }
     }
 

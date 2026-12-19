@@ -3,7 +3,7 @@ use bevy_material::bind_group_layout_entries::{
     BindGroupLayoutEntryBuilder,
 };
 
-use super::BufferVec;
+use super::{Buffer, BufferId, BufferVec};
 use crate::{
     render_resource::batched_uniform_buffer::BatchedUniformBuffer,
     renderer::{RenderDevice, RenderQueue},
@@ -94,6 +94,13 @@ impl<T: GpuArrayBufferable> GpuArrayBuffer<T> {
         match self {
             GpuArrayBuffer::Uniform(buffer) => buffer.binding(),
             GpuArrayBuffer::Storage(buffer) => buffer.binding(),
+        }
+    }
+
+    pub fn buffer_id(&self) -> Option<BufferId> {
+        match self {
+            GpuArrayBuffer::Uniform(buffer) => buffer.buffer().map(Buffer::id),
+            GpuArrayBuffer::Storage(buffer) => buffer.buffer().map(Buffer::id),
         }
     }
 
