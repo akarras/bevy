@@ -20,8 +20,14 @@ use bevy_render::{
 use bevy_window::{ResolvedDisplayTarget, TransferFunction, SCRGB_REFERENCE_WHITE_NITS};
 
 #[derive(Default)]
+struct ViewUpscalingCacheEntry {
+    slots: [Option<(TextureViewId, BindGroup)>; 2],
+    next_slot: usize,
+}
+
+#[derive(Default)]
 pub struct UpscalingBindGroupCache {
-    cached: EntityHashMap<(TextureViewId, BindGroup)>,
+    cached: EntityHashMap<ViewUpscalingCacheEntry>,
     display_target: Option<(BufferId, BindGroup)>,
 }
 
@@ -71,22 +77,28 @@ pub fn upscaling(
 
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
+    let main_texture_view_id = main_texture_view.id();
 
-    let valid = cache
-        .cached
-        .get(&view_entity)
-        .is_some_and(|(id, _)| main_texture_view.id() == *id);
-    if !valid {
-        let bind_group = blit_pipeline.create_bind_group(
-            ctx.render_device(),
-            main_texture_view,
-            &pipeline_cache,
-        );
-        cache
-            .cached
-            .insert(view_entity, (main_texture_view.id(), bind_group));
-    }
-    let bind_group = &cache.cached[&view_entity].1;
+    let view_cache = cache.cached.entry(view_entity).or_default();
+    let slot_idx = view_cache
+        .slots
+        .iter()
+        .position(|slot| {
+            slot.as_ref()
+                .is_some_and(|(id, _)| *id == main_texture_view_id)
+        })
+        .unwrap_or_else(|| {
+            let bind_group = blit_pipeline.create_bind_group(
+                ctx.render_device(),
+                main_texture_view,
+                &pipeline_cache,
+            );
+            let idx = view_cache.next_slot;
+            view_cache.next_slot = 1 - idx;
+            view_cache.slots[idx] = Some((main_texture_view_id, bind_group));
+            idx
+        });
+    let bind_group = &view_cache.slots[slot_idx].as_ref().unwrap().1;
 
     let Some(out_attachment) = target.out_texture_color_attachment(converted_clear_color) else {
         return;

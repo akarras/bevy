@@ -6,6 +6,7 @@
 //! [`MeshInputUniform`]s instead and use the GPU to calculate the remaining
 //! derived fields in [`MeshUniform`].
 
+use core::hash::Hash;
 use core::num::{NonZero, NonZeroU64};
 
 use bevy_app::{App, Plugin};
@@ -28,7 +29,7 @@ use bevy_ecs::{
     query::{Has, Or, With, Without},
     resource::Resource,
     schedule::{common_conditions::any_match_filter, IntoScheduleConfigs as _},
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_log::warn_once;
@@ -53,11 +54,11 @@ use bevy_render::{
     render_resource::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        BindingResource, Buffer, BufferBinding, BufferVec, CachedComputePipelineId,
+        BindingResource, Buffer, BufferBinding, BufferId, BufferVec, CachedComputePipelineId,
         ComputePassDescriptor, ComputePipelineDescriptor, DynamicBindGroupLayoutEntries,
         PartialBufferVec, PipelineCache, RawBufferVec, ShaderStages, ShaderType,
         SparseBufferUpdateBindGroups, SparseBufferUpdateJobs, SparseBufferUpdatePipelines,
-        SpecializedComputePipeline, SpecializedComputePipelines, TextureSampleType,
+        SpecializedComputePipeline, SpecializedComputePipelines, TextureSampleType, TextureViewId,
         UninitBufferVec,
     },
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -676,7 +677,13 @@ pub fn allocate_uniforms(
             {
                 // Invoke the local scan (step 1).
                 compute_pass.set_pipeline(uniform_allocation_local_scan_pipeline);
-                compute_pass.set_bind_group(0, &uniform_allocation_bind_group.bind_group, &[]);
+                compute_pass.set_bind_group(
+                    0,
+                    &uniform_allocation_bind_group.bind_group,
+                    &[uniform_allocation_bind_group
+                        .metadata_index
+                        .uniform_offset()],
+                );
                 let local_scan_workgroup_count = uniform_allocation_bind_group
                     .bin_count
                     .div_ceil(UNIFORM_ALLOCATION_WORKGROUP_SIZE);
@@ -771,7 +778,11 @@ pub fn unpack_bins(
                     .iter()
                     .chain(phase_bin_unpacking_bind_groups.non_indexed.iter())
                 {
-                    compute_pass.set_bind_group(0, &bin_unpacking_bind_group.bind_group, &[]);
+                    compute_pass.set_bind_group(
+                        0,
+                        &bin_unpacking_bind_group.bind_group,
+                        &[bin_unpacking_bind_group.metadata_index.uniform_offset()],
+                    );
                     let workgroup_count = (bin_unpacking_bind_group.mesh_instance_count as usize)
                         .div_ceil(WORKGROUP_SIZE);
                     if workgroup_count > 0 {
@@ -1755,7 +1766,7 @@ fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<5> {
         (
             // @group(0) @binding(0) var<uniform> bin_unpacking_metadata:
             // BinUnpackingMetadata;
-            uniform_buffer::<GpuBinUnpackingMetadata>(false),
+            uniform_buffer::<GpuBinUnpackingMetadata>(true),
             // @group(0) @binding(1) var<storage> binned_mesh_instances:
             // array<BinnedMeshInstance>;
             storage_buffer_read_only::<GpuRenderBinnedMeshInstance>(false),
@@ -1780,7 +1791,7 @@ fn uniform_allocation_bind_group_layout_entries() -> BindGroupLayoutEntries<4> {
         (
             // @group(0) @binding(0) var<uniform> allocate_uniforms_metadata:
             // AllocateUniformsMetadata;
-            uniform_buffer::<GpuUniformAllocationMetadata>(false),
+            uniform_buffer::<GpuUniformAllocationMetadata>(true),
             // @group(0) @binding(1) var<storage> bin_metadata: array<BinMetadata>;
             storage_buffer_read_only::<GpuBinMetadata>(false),
             // @group(0) @binding(2) var<storage, read_write>
@@ -2171,6 +2182,165 @@ impl UniformAllocationPipelines {
     }
 }
 
+/// Frame-scoped bind-group cache that retains entries referenced within the last two frames
+/// (accommodating 2-frame ping-pong buffers without per-frame re-hashing) and evicts unused
+/// entries so dropped buffers/textures are released promptly.
+struct FrameBindGroupCache<K> {
+    entries: HashMap<K, (u64, BindGroup)>,
+    generation: u64,
+}
+
+impl<K> Default for FrameBindGroupCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+            generation: 0,
+        }
+    }
+}
+
+impl<K: Eq + Hash + Copy> FrameBindGroupCache<K> {
+    fn get_or_insert(&mut self, key: K, create: impl FnOnce() -> BindGroup) -> BindGroup {
+        let generation = self.generation;
+        if let Some((last_used, bg)) = self.entries.get_mut(&key) {
+            *last_used = generation;
+            return bg.clone();
+        }
+        let bg = create();
+        self.entries.insert(key, (generation, bg.clone()));
+        bg
+    }
+
+    fn end_frame(&mut self) {
+        let generation = self.generation;
+        self.entries
+            .retain(|_, (last_used, _)| generation.saturating_sub(*last_used) <= 1);
+        self.generation = generation.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DirectPreprocessBindGroupKey {
+    view_uniforms: BufferId,
+    current_input: BufferId,
+    previous_input: BufferId,
+    work_items: BufferId,
+    work_items_size: Option<NonZero<u64>>,
+    data: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IndirectFrustumPreprocessBindGroupKey {
+    indexed: bool,
+    current_input: BufferId,
+    previous_input: BufferId,
+    work_items: BufferId,
+    work_items_size: Option<NonZero<u64>>,
+    data: BufferId,
+    metadata: BufferId,
+    culling_data: BufferId,
+    visibility_ranges: BufferId,
+    view_uniforms: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IndirectOcclusionEarlyBindGroupKey {
+    indexed: bool,
+    current_input: BufferId,
+    previous_input: BufferId,
+    work_items: BufferId,
+    work_items_size: Option<NonZero<u64>>,
+    data: BufferId,
+    metadata: BufferId,
+    culling_data: BufferId,
+    visibility_ranges: BufferId,
+    view_uniforms: BufferId,
+    depth_pyramid: TextureViewId,
+    previous_view: BufferId,
+    previous_view_offset: u32,
+    late_work_items: BufferId,
+    late_indirect_params: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IndirectOcclusionLateBindGroupKey {
+    indexed: bool,
+    current_input: BufferId,
+    previous_input: BufferId,
+    late_work_items: BufferId,
+    late_work_items_size: Option<NonZero<u64>>,
+    data: BufferId,
+    metadata: BufferId,
+    culling_data: BufferId,
+    visibility_ranges: BufferId,
+    view_uniforms: BufferId,
+    depth_pyramid: TextureViewId,
+    previous_view: BufferId,
+    previous_view_offset: u32,
+    late_indirect_params: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ResetIndirectBatchSetsBindGroupKey {
+    indexed: bool,
+    batch_sets: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BuildIndirectParamsBindGroupKey {
+    indexed: bool,
+    current_input: BufferId,
+    metadata: BufferId,
+    metadata_size: Option<NonZeroU64>,
+    batch_sets: BufferId,
+    build_jobs: BufferId,
+    data: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BinUnpackingBindGroupKey {
+    indexed: bool,
+    metadata_buffer: BufferId,
+    render_binned_mesh_instance_buffer: BufferId,
+    work_item_buffer: BufferId,
+    bin_metadata_buffer: BufferId,
+    bin_index_to_bin_metadata_index_buffer: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct UniformAllocationBindGroupKey {
+    indexed: bool,
+    metadata_buffer: BufferId,
+    bin_metadata_buffer: BufferId,
+    indirect_parameters_metadata_buffer: BufferId,
+    fan_buffer: BufferId,
+}
+
+#[derive(Default)]
+pub struct PreprocessBindGroupCaches {
+    direct: FrameBindGroupCache<DirectPreprocessBindGroupKey>,
+    frustum: FrameBindGroupCache<IndirectFrustumPreprocessBindGroupKey>,
+    occlusion_early: FrameBindGroupCache<IndirectOcclusionEarlyBindGroupKey>,
+    occlusion_late: FrameBindGroupCache<IndirectOcclusionLateBindGroupKey>,
+    reset_indirect: FrameBindGroupCache<ResetIndirectBatchSetsBindGroupKey>,
+    build_indirect: FrameBindGroupCache<BuildIndirectParamsBindGroupKey>,
+    bin_unpacking: FrameBindGroupCache<BinUnpackingBindGroupKey>,
+    uniform_allocation: FrameBindGroupCache<UniformAllocationBindGroupKey>,
+}
+
+impl PreprocessBindGroupCaches {
+    fn end_frame(&mut self) {
+        self.direct.end_frame();
+        self.frustum.end_frame();
+        self.occlusion_early.end_frame();
+        self.occlusion_late.end_frame();
+        self.reset_indirect.end_frame();
+        self.build_indirect.end_frame();
+        self.bin_unpacking.end_frame();
+        self.uniform_allocation.end_frame();
+    }
+}
+
 /// A system that attaches buffers to bind groups for the variants of the
 /// compute shaders relating to mesh preprocessing.
 #[expect(
@@ -2179,7 +2349,7 @@ impl UniformAllocationPipelines {
 )]
 pub fn prepare_preprocess_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView)>,
+    mut views: Query<(Entity, &ExtractedView, Option<&mut PreprocessBindGroups>)>,
     view_depth_pyramids: Query<(&ViewDepthPyramid, &PreviousViewUniformOffset)>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
@@ -2192,8 +2362,17 @@ pub fn prepare_preprocess_bind_groups(
     view_uniforms: Res<ViewUniforms>,
     previous_view_uniforms: Res<PreviousViewUniforms>,
     pipelines: Res<PreprocessPipelines>,
-    mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
-    mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
+    (
+        mut build_indirect_parameters_bind_groups,
+        mut bin_unpacking_bind_groups,
+        mut uniform_allocation_bind_groups,
+        mut caches,
+    ): (
+        Option<ResMut<BuildIndirectParametersBindGroups>>,
+        ResMut<BinUnpackingBindGroups>,
+        ResMut<UniformAllocationBindGroups>,
+        Local<PreprocessBindGroupCaches>,
+    ),
 ) {
     // Grab the `BatchedInstanceBuffers`.
     let BatchedInstanceBuffers {
@@ -2214,7 +2393,7 @@ pub fn prepare_preprocess_bind_groups(
     let mut any_indirect = false;
 
     // Loop over each view.
-    for (view_entity, view) in &views {
+    for (view_entity, view, existing_bind_groups) in &mut views {
         let mut bind_groups = TypeIdHashMap::default();
 
         // Loop over each phase.
@@ -2259,13 +2438,13 @@ pub fn prepare_preprocess_bind_groups(
                 data_buffer,
             };
 
-            // Depending on the type of work items we have, construct the
+            // Depending on the type of work items we have, construct or reuse the
             // appropriate bind groups.
             let (was_indirect, bind_group) = match *work_item_buffers {
                 PreprocessWorkItemBuffers::Direct(ref work_item_buffer) => (
                     false,
                     preprocess_bind_group_builder
-                        .create_direct_preprocess_bind_groups(work_item_buffer),
+                        .create_direct_preprocess_bind_groups(work_item_buffer, &mut caches),
                 ),
 
                 PreprocessWorkItemBuffers::Indirect {
@@ -2280,6 +2459,7 @@ pub fn prepare_preprocess_bind_groups(
                             indexed_work_item_buffer,
                             non_indexed_work_item_buffer,
                             gpu_occlusion_culling_work_item_buffers,
+                            &mut caches,
                         ),
                 ),
 
@@ -2293,6 +2473,7 @@ pub fn prepare_preprocess_bind_groups(
                         .create_indirect_frustum_culling_preprocess_bind_groups(
                             indexed_work_item_buffer,
                             non_indexed_work_item_buffer,
+                            &mut caches,
                         ),
                 ),
             };
@@ -2304,29 +2485,35 @@ pub fn prepare_preprocess_bind_groups(
             }
         }
 
-        // Save the bind groups.
-        commands
-            .entity(view_entity)
-            .insert(PreprocessBindGroups(bind_groups));
+        // Save the bind groups in place when the component already exists.
+        if let Some(mut existing) = existing_bind_groups {
+            existing.0 = bind_groups;
+        } else {
+            commands
+                .entity(view_entity)
+                .insert(PreprocessBindGroups(bind_groups));
+        }
     }
 
-    // Now, if there were any indirect draw commands, create the bind groups for
+    // Now, if there were any indirect draw commands, create or reuse the bind groups for
     // the indirect parameters building shader.
     if any_indirect {
         create_build_indirect_parameters_bind_groups(
             &mut commands,
+            build_indirect_parameters_bind_groups.as_deref_mut(),
             &render_device,
             &pipeline_cache,
             &pipelines,
             current_input_buffer,
             &indirect_parameters_buffers,
             &indirect_parameters_build_jobs,
+            &mut caches,
         );
     }
 
-    // Create the bind groups we'll need for each dispatch of the bin unpacking
+    // Create or reuse the bind groups we'll need for each dispatch of the bin unpacking
     // (`unpack_bins`) and uniform allocation (`allocate_uniforms`) shaders.
-    for (_, view) in &views {
+    for (_, view, _) in &views {
         create_bin_unpacking_bind_groups(
             &mut bin_unpacking_bind_groups,
             &render_device,
@@ -2336,6 +2523,7 @@ pub fn prepare_preprocess_bind_groups(
             phase_instance_buffers,
             &scene_unpacking_buffers,
             &view.retained_view_entity,
+            &mut caches,
         );
         create_uniform_allocation_bind_groups(
             &mut uniform_allocation_bind_groups,
@@ -2345,8 +2533,11 @@ pub fn prepare_preprocess_bind_groups(
             &indirect_parameters_buffers,
             &scene_unpacking_buffers,
             &view.retained_view_entity,
+            &mut caches,
         );
     }
+
+    caches.end_frame();
 }
 
 /// A temporary structure that stores all the information needed to construct
@@ -2394,12 +2585,17 @@ struct PreprocessBindGroupBuilder<'a> {
 }
 
 impl<'a> PreprocessBindGroupBuilder<'a> {
-    /// Creates the bind groups for mesh preprocessing when GPU frustum culling
+    /// Creates or reuses the bind groups for mesh preprocessing when GPU frustum culling
     /// and GPU occlusion culling are both disabled.
     fn create_direct_preprocess_bind_groups(
         &self,
         work_item_buffer: &RawBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<PhasePreprocessBindGroups> {
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
+        let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
+        let work_item_gpu_buffer = work_item_buffer.buffer()?;
+
         // Don't use `as_entire_binding()` here; the shader reads the array
         // length and the underlying buffer may be longer than the actual size
         // of the vector.
@@ -2408,31 +2604,42 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
         )
         .ok();
 
+        let key = DirectPreprocessBindGroupKey {
+            view_uniforms: view_uniforms_buffer.id(),
+            current_input: self.current_input_buffer.id(),
+            previous_input: self.previous_input_buffer.id(),
+            work_items: work_item_gpu_buffer.id(),
+            work_items_size: work_item_buffer_size,
+            data: self.data_buffer.id(),
+        };
+
         Some(PhasePreprocessBindGroups::Direct(
-            self.render_device.create_bind_group(
-                "preprocess_direct_bind_group",
-                &self
-                    .pipeline_cache
-                    .get_bind_group_layout(&self.pipelines.direct_preprocess.bind_group_layout),
-                &BindGroupEntries::with_indices((
-                    (0, self.view_uniforms.uniforms.binding()?),
-                    (3, self.current_input_buffer.as_entire_binding()),
-                    (4, self.previous_input_buffer.as_entire_binding()),
-                    (
-                        5,
-                        BindingResource::Buffer(BufferBinding {
-                            buffer: work_item_buffer.buffer()?,
-                            offset: 0,
-                            size: work_item_buffer_size,
-                        }),
-                    ),
-                    (6, self.data_buffer.as_entire_binding()),
-                )),
-            ),
+            caches.direct.get_or_insert(key, || {
+                self.render_device.create_bind_group(
+                    "preprocess_direct_bind_group",
+                    &self
+                        .pipeline_cache
+                        .get_bind_group_layout(&self.pipelines.direct_preprocess.bind_group_layout),
+                    &BindGroupEntries::with_indices((
+                        (0, view_uniforms_binding),
+                        (3, self.current_input_buffer.as_entire_binding()),
+                        (4, self.previous_input_buffer.as_entire_binding()),
+                        (
+                            5,
+                            BindingResource::Buffer(BufferBinding {
+                                buffer: work_item_gpu_buffer,
+                                offset: 0,
+                                size: work_item_buffer_size,
+                            }),
+                        ),
+                        (6, self.data_buffer.as_entire_binding()),
+                    )),
+                )
+            }),
         ))
     }
 
-    /// Creates the bind groups for mesh preprocessing when GPU occlusion
+    /// Creates or reuses the bind groups for mesh preprocessing when GPU occlusion
     /// culling is enabled.
     fn create_indirect_occlusion_culling_preprocess_bind_groups(
         &self,
@@ -2440,6 +2647,7 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
         indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
         non_indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
         gpu_occlusion_culling_work_item_buffers: &GpuOcclusionCullingWorkItemBuffers,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<PhasePreprocessBindGroups> {
         let GpuOcclusionCullingWorkItemBuffers {
             late_indexed: ref late_indexed_work_item_buffer,
@@ -2456,6 +2664,7 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 previous_view_uniform_offset,
                 indexed_work_item_buffer,
                 late_indexed_work_item_buffer,
+                caches,
             ),
 
             early_non_indexed: self.create_indirect_occlusion_culling_early_non_indexed_bind_group(
@@ -2463,23 +2672,26 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 previous_view_uniform_offset,
                 non_indexed_work_item_buffer,
                 late_non_indexed_work_item_buffer,
+                caches,
             ),
 
             late_indexed: self.create_indirect_occlusion_culling_late_indexed_bind_group(
                 view_depth_pyramid,
                 previous_view_uniform_offset,
                 late_indexed_work_item_buffer,
+                caches,
             ),
 
             late_non_indexed: self.create_indirect_occlusion_culling_late_non_indexed_bind_group(
                 view_depth_pyramid,
                 previous_view_uniform_offset,
                 late_non_indexed_work_item_buffer,
+                caches,
             ),
         })
     }
 
-    /// Creates the bind group for the first phase of mesh preprocessing of
+    /// Creates or reuses the bind group for the first phase of mesh preprocessing of
     /// indexed meshes when GPU occlusion culling is enabled.
     fn create_indirect_occlusion_culling_early_indexed_bind_group(
         &self,
@@ -2487,9 +2699,12 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
         previous_view_uniform_offset: &PreviousViewUniformOffset,
         indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
         late_indexed_work_item_buffer: &UninitBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
         let previous_view_buffer = self.previous_view_uniforms.uniforms.buffer()?;
 
@@ -2516,7 +2731,25 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectOcclusionEarlyBindGroupKey {
+                    indexed: true,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    work_items: indexed_work_item_gpu_buffer.id(),
+                    work_items_size: indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                    depth_pyramid: view_depth_pyramid.all_mips.id(),
+                    previous_view: previous_view_buffer.id(),
+                    previous_view_offset: previous_view_uniform_offset.offset,
+                    late_work_items: late_indexed_work_item_gpu_buffer.id(),
+                    late_indirect_params: late_indexed_indirect_parameters_buffer.id(),
+                };
+
+                Some(caches.occlusion_early.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_early_indexed_gpu_occlusion_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -2595,14 +2828,14 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                                 },
                             ),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 
-    /// Creates the bind group for the first phase of mesh preprocessing of
+    /// Creates or reuses the bind group for the first phase of mesh preprocessing of
     /// non-indexed meshes when GPU occlusion culling is enabled.
     fn create_indirect_occlusion_culling_early_non_indexed_bind_group(
         &self,
@@ -2610,9 +2843,12 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
         previous_view_uniform_offset: &PreviousViewUniformOffset,
         non_indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
         late_non_indexed_work_item_buffer: &UninitBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
         let previous_view_buffer = self.previous_view_uniforms.uniforms.buffer()?;
 
@@ -2639,7 +2875,25 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectOcclusionEarlyBindGroupKey {
+                    indexed: false,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    work_items: non_indexed_work_item_gpu_buffer.id(),
+                    work_items_size: non_indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: non_indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                    depth_pyramid: view_depth_pyramid.all_mips.id(),
+                    previous_view: previous_view_buffer.id(),
+                    previous_view_offset: previous_view_uniform_offset.offset,
+                    late_work_items: late_non_indexed_work_item_buffer.id(),
+                    late_indirect_params: late_non_indexed_indirect_parameters_buffer.id(),
+                };
+
+                Some(caches.occlusion_early.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_early_non_indexed_gpu_occlusion_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -2716,23 +2970,26 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                                 },
                             ),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 
-    /// Creates the bind group for the second phase of mesh preprocessing of
+    /// Creates or reuses the bind group for the second phase of mesh preprocessing of
     /// indexed meshes when GPU occlusion culling is enabled.
     fn create_indirect_occlusion_culling_late_indexed_bind_group(
         &self,
         view_depth_pyramid: &ViewDepthPyramid,
         previous_view_uniform_offset: &PreviousViewUniformOffset,
         late_indexed_work_item_buffer: &UninitBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
         let previous_view_buffer = self.previous_view_uniforms.uniforms.buffer()?;
 
@@ -2757,7 +3014,24 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectOcclusionLateBindGroupKey {
+                    indexed: true,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    late_work_items: late_indexed_work_item_gpu_buffer.id(),
+                    late_work_items_size: late_indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                    depth_pyramid: view_depth_pyramid.all_mips.id(),
+                    previous_view: previous_view_buffer.id(),
+                    previous_view_offset: previous_view_uniform_offset.offset,
+                    late_indirect_params: late_indexed_indirect_parameters_buffer.id(),
+                };
+
+                Some(caches.occlusion_late.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_late_indexed_gpu_occlusion_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -2825,23 +3099,26 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                                 },
                             ),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 
-    /// Creates the bind group for the second phase of mesh preprocessing of
+    /// Creates or reuses the bind group for the second phase of mesh preprocessing of
     /// non-indexed meshes when GPU occlusion culling is enabled.
     fn create_indirect_occlusion_culling_late_non_indexed_bind_group(
         &self,
         view_depth_pyramid: &ViewDepthPyramid,
         previous_view_uniform_offset: &PreviousViewUniformOffset,
         late_non_indexed_work_item_buffer: &UninitBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
         let previous_view_buffer = self.previous_view_uniforms.uniforms.buffer()?;
 
@@ -2866,7 +3143,24 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectOcclusionLateBindGroupKey {
+                    indexed: false,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    late_work_items: non_indexed_work_item_gpu_buffer.id(),
+                    late_work_items_size: non_indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: non_indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                    depth_pyramid: view_depth_pyramid.all_mips.id(),
+                    previous_view: previous_view_buffer.id(),
+                    previous_view_offset: previous_view_uniform_offset.offset,
+                    late_indirect_params: late_non_indexed_indirect_parameters_buffer.id(),
+                };
+
+                Some(caches.occlusion_late.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_late_non_indexed_gpu_occlusion_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -2934,37 +3228,44 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                                 },
                             ),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 
-    /// Creates the bind groups for mesh preprocessing when GPU frustum culling
+    /// Creates or reuses the bind groups for mesh preprocessing when GPU frustum culling
     /// is enabled, but GPU occlusion culling is disabled.
     fn create_indirect_frustum_culling_preprocess_bind_groups(
         &self,
         indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
         non_indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<PhasePreprocessBindGroups> {
         Some(PhasePreprocessBindGroups::IndirectFrustumCulling {
-            indexed: self
-                .create_indirect_frustum_culling_indexed_bind_group(indexed_work_item_buffer),
+            indexed: self.create_indirect_frustum_culling_indexed_bind_group(
+                indexed_work_item_buffer,
+                caches,
+            ),
             non_indexed: self.create_indirect_frustum_culling_non_indexed_bind_group(
                 non_indexed_work_item_buffer,
+                caches,
             ),
         })
     }
 
-    /// Creates the bind group for mesh preprocessing of indexed meshes when GPU
+    /// Creates or reuses the bind group for mesh preprocessing of indexed meshes when GPU
     /// frustum culling is enabled, but GPU occlusion culling is disabled.
     fn create_indirect_frustum_culling_indexed_bind_group(
         &self,
         indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
 
         match (
@@ -2983,7 +3284,20 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectFrustumPreprocessBindGroupKey {
+                    indexed: true,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    work_items: indexed_work_item_gpu_buffer.id(),
+                    work_items_size: indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                };
+
+                Some(caches.frustum.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_gpu_indexed_frustum_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -3009,21 +3323,24 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                             (10, visibility_range_binding.clone()),
                             (0, view_uniforms_binding.clone()),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 
-    /// Creates the bind group for mesh preprocessing of non-indexed meshes when
+    /// Creates or reuses the bind group for mesh preprocessing of non-indexed meshes when
     /// GPU frustum culling is enabled, but GPU occlusion culling is disabled.
     fn create_indirect_frustum_culling_non_indexed_bind_group(
         &self,
         non_indexed_work_item_buffer: &PartialBufferVec<PreprocessWorkItem>,
+        caches: &mut PreprocessBindGroupCaches,
     ) -> Option<BindGroup> {
         let mesh_culling_data_buffer = self.mesh_culling_data_buffer.buffer()?;
+        let visibility_range_buffer = self.visibility_range_data_buffer.buffer()?;
         let visibility_range_binding = self.visibility_range_data_buffer.binding()?;
+        let view_uniforms_buffer = self.view_uniforms.uniforms.buffer()?;
         let view_uniforms_binding = self.view_uniforms.uniforms.binding()?;
 
         match (
@@ -3042,7 +3359,20 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                 )
                 .ok();
 
-                Some(
+                let key = IndirectFrustumPreprocessBindGroupKey {
+                    indexed: false,
+                    current_input: self.current_input_buffer.id(),
+                    previous_input: self.previous_input_buffer.id(),
+                    work_items: non_indexed_work_item_gpu_buffer.id(),
+                    work_items_size: non_indexed_work_item_buffer_size,
+                    data: self.data_buffer.id(),
+                    metadata: non_indexed_metadata_buffer.id(),
+                    culling_data: mesh_culling_data_buffer.id(),
+                    visibility_ranges: visibility_range_buffer.id(),
+                    view_uniforms: view_uniforms_buffer.id(),
+                };
+
+                Some(caches.frustum.get_or_insert(key, || {
                     self.render_device.create_bind_group(
                         "preprocess_gpu_non_indexed_frustum_culling_bind_group",
                         &self.pipeline_cache.get_bind_group_layout(
@@ -3084,25 +3414,31 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
                             // @group(0) @binding(0) var<uniform> view: View;
                             (0, view_uniforms_binding.clone()),
                         )),
-                    ),
-                )
+                    )
+                }))
             }
             _ => None,
         }
     }
 }
 
-/// A system that creates bind groups from the indirect parameters metadata and
+/// A helper that creates or reuses bind groups from the indirect parameters metadata and
 /// data buffers for the indirect batch set reset shader and the indirect
 /// parameter building shader.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching prepare_preprocess_bind_groups parameters"
+)]
 fn create_build_indirect_parameters_bind_groups(
     commands: &mut Commands,
+    existing: Option<&mut BuildIndirectParametersBindGroups>,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
     pipelines: &PreprocessPipelines,
     current_input_buffer: &Buffer,
     indirect_parameters_buffers: &IndirectParametersBuffers,
     indirect_parameters_build_jobs: &IndirectParametersBuildJobs,
+    caches: &mut PreprocessBindGroupCaches,
 ) {
     let mut build_indirect_parameters_bind_groups = BuildIndirectParametersBindGroups::new();
 
@@ -3114,40 +3450,52 @@ fn create_build_indirect_parameters_bind_groups(
                     .indexed
                     .batch_sets_buffer()
                     .map(|indexed_batch_sets_buffer| {
-                        render_device.create_bind_group(
-                            "reset_indexed_indirect_batch_sets_bind_group",
-                            // The early bind group is good for the main phase and late
-                            // phase too. They bind the same buffers.
-                            &pipeline_cache.get_bind_group_layout(
-                                &pipelines
-                                    .early_phase
-                                    .reset_indirect_batch_sets
-                                    .bind_group_layout,
-                            ),
-                            &BindGroupEntries::sequential((
-                                indexed_batch_sets_buffer.as_entire_binding(),
-                            )),
-                        )
+                        let key = ResetIndirectBatchSetsBindGroupKey {
+                            indexed: true,
+                            batch_sets: indexed_batch_sets_buffer.id(),
+                        };
+                        caches.reset_indirect.get_or_insert(key, || {
+                            render_device.create_bind_group(
+                                "reset_indexed_indirect_batch_sets_bind_group",
+                                // The early bind group is good for the main phase and late
+                                // phase too. They bind the same buffers.
+                                &pipeline_cache.get_bind_group_layout(
+                                    &pipelines
+                                        .early_phase
+                                        .reset_indirect_batch_sets
+                                        .bind_group_layout,
+                                ),
+                                &BindGroupEntries::sequential((
+                                    indexed_batch_sets_buffer.as_entire_binding(),
+                                )),
+                            )
+                        })
                     }),
 
                 reset_non_indexed_indirect_batch_sets: phase_indirect_parameters_buffer
                     .non_indexed
                     .batch_sets_buffer()
                     .map(|non_indexed_batch_sets_buffer| {
-                        render_device.create_bind_group(
-                            "reset_non_indexed_indirect_batch_sets_bind_group",
-                            // The early bind group is good for the main phase and late
-                            // phase too. They bind the same buffers.
-                            &pipeline_cache.get_bind_group_layout(
-                                &pipelines
-                                    .early_phase
-                                    .reset_indirect_batch_sets
-                                    .bind_group_layout,
-                            ),
-                            &BindGroupEntries::sequential((
-                                non_indexed_batch_sets_buffer.as_entire_binding(),
-                            )),
-                        )
+                        let key = ResetIndirectBatchSetsBindGroupKey {
+                            indexed: false,
+                            batch_sets: non_indexed_batch_sets_buffer.id(),
+                        };
+                        caches.reset_indirect.get_or_insert(key, || {
+                            render_device.create_bind_group(
+                                "reset_non_indexed_indirect_batch_sets_bind_group",
+                                // The early bind group is good for the main phase and late
+                                // phase too. They bind the same buffers.
+                                &pipeline_cache.get_bind_group_layout(
+                                    &pipelines
+                                        .early_phase
+                                        .reset_indirect_batch_sets
+                                        .bind_group_layout,
+                                ),
+                                &BindGroupEntries::sequential((
+                                    non_indexed_batch_sets_buffer.as_entire_binding(),
+                                )),
+                            )
+                        })
                     }),
 
                 build_indexed_indirect: match (
@@ -3161,54 +3509,68 @@ fn create_build_indirect_parameters_bind_groups(
                         Some(indexed_indirect_parameters_data_buffer),
                         Some(indexed_batch_sets_buffer),
                         Some(indirect_parameters_build_job_buffer),
-                    ) => Some(
-                        render_device.create_bind_group(
-                            "build_indexed_indirect_parameters_bind_group",
-                            // The frustum culling bind group is good for occlusion culling
-                            // too. They bind the same buffers.
-                            &pipeline_cache.get_bind_group_layout(
-                                &pipelines
-                                    .gpu_frustum_culling_build_indexed_indirect_params
-                                    .bind_group_layout,
-                            ),
-                            &BindGroupEntries::with_indices((
-                                // @group(0) @binding(0) var<storage>
-                                // current_input: array<MeshInput>;
-                                (0, current_input_buffer.as_entire_binding()),
-                                // @group(0) @binding(1) var<storage>
-                                // indirect_parameters_metadata:
-                                // array<IndirectParametersMetadata>;
-                                (
-                                    1,
-                                    indexed_indirect_parameters_metadata_buffer.as_entire_binding(),
+                    ) => {
+                        let key = BuildIndirectParamsBindGroupKey {
+                            indexed: true,
+                            current_input: current_input_buffer.id(),
+                            metadata: indexed_indirect_parameters_metadata_buffer.id(),
+                            metadata_size: None,
+                            batch_sets: indexed_batch_sets_buffer.id(),
+                            build_jobs: indirect_parameters_build_job_buffer.id(),
+                            data: indexed_indirect_parameters_data_buffer.id(),
+                        };
+                        Some(caches.build_indirect.get_or_insert(key, || {
+                            render_device.create_bind_group(
+                                "build_indexed_indirect_parameters_bind_group",
+                                // The frustum culling bind group is good for occlusion culling
+                                // too. They bind the same buffers.
+                                &pipeline_cache.get_bind_group_layout(
+                                    &pipelines
+                                        .gpu_frustum_culling_build_indexed_indirect_params
+                                        .bind_group_layout,
                                 ),
-                                // @group(0) @binding(3) var<storage,
-                                // read_write> indirect_batch_sets:
-                                // array<IndirectBatchSet>;
-                                (3, indexed_batch_sets_buffer.as_entire_binding()),
-                                // @group(0) @binding(4) var<uniform>
-                                // indirect_parameters_build_job:
-                                // IndirectParametersBuildJob;
-                                (
-                                    4,
-                                    BindingResource::Buffer(BufferBinding {
-                                        buffer: indirect_parameters_build_job_buffer,
-                                        offset: 0,
-                                        size: NonZeroU64::new(
-                                            size_of::<IndirectParametersBuildJob>() as u64,
-                                        ),
-                                    }),
-                                ),
-                                // @group(0) @binding(5) var<storage,
-                                // read_write> indirect_parameters:
-                                // array<IndirectParametersIndexed>;
-                                (
-                                    5,
-                                    indexed_indirect_parameters_data_buffer.as_entire_binding(),
-                                ),
-                            )),
-                        ),
-                    ),
+                                &BindGroupEntries::with_indices((
+                                    // @group(0) @binding(0) var<storage>
+                                    // current_input: array<MeshInput>;
+                                    (0, current_input_buffer.as_entire_binding()),
+                                    // @group(0) @binding(1) var<storage>
+                                    // indirect_parameters_metadata:
+                                    // array<IndirectParametersMetadata>;
+                                    (
+                                        1,
+                                        indexed_indirect_parameters_metadata_buffer
+                                            .as_entire_binding(),
+                                    ),
+                                    // @group(0) @binding(3) var<storage,
+                                    // read_write> indirect_batch_sets:
+                                    // array<IndirectBatchSet>;
+                                    (3, indexed_batch_sets_buffer.as_entire_binding()),
+                                    // @group(0) @binding(4) var<uniform>
+                                    // indirect_parameters_build_job:
+                                    // IndirectParametersBuildJob;
+                                    (
+                                        4,
+                                        BindingResource::Buffer(BufferBinding {
+                                            buffer: indirect_parameters_build_job_buffer,
+                                            offset: 0,
+                                            size: NonZeroU64::new(size_of::<
+                                                IndirectParametersBuildJob,
+                                            >(
+                                            )
+                                                as u64),
+                                        }),
+                                    ),
+                                    // @group(0) @binding(5) var<storage,
+                                    // read_write> indirect_parameters:
+                                    // array<IndirectParametersIndexed>;
+                                    (
+                                        5,
+                                        indexed_indirect_parameters_data_buffer.as_entire_binding(),
+                                    ),
+                                )),
+                            )
+                        }))
+                    }
                     _ => None,
                 },
 
@@ -3227,78 +3589,98 @@ fn create_build_indirect_parameters_bind_groups(
                         Some(non_indexed_indirect_parameters_data_buffer),
                         Some(non_indexed_batch_sets_buffer),
                         Some(indirect_parameters_build_job_buffer),
-                    ) => Some(
-                        render_device.create_bind_group(
-                            "build_non_indexed_indirect_parameters_bind_group",
-                            // The frustum culling bind group is good for occlusion culling
-                            // too. They bind the same buffers.
-                            &pipeline_cache.get_bind_group_layout(
-                                &pipelines
-                                    .gpu_frustum_culling_build_non_indexed_indirect_params
-                                    .bind_group_layout,
-                            ),
-                            &BindGroupEntries::with_indices((
-                                // @group(0) @binding(0) var<storage>
-                                // current_input: array<MeshInput>;
-                                (0, current_input_buffer.as_entire_binding()),
-                                // @group(0) @binding(1) var<storage>
-                                // indirect_parameters_metadata:
-                                // array<IndirectParametersMetadata>;
-                                //
-                                // Don't use `as_entire_binding` here; the shader reads
-                                // the length and `RawBufferVec` overallocates.
-                                (
-                                    1,
-                                    BufferBinding {
-                                        buffer: non_indexed_indirect_parameters_metadata_buffer,
-                                        offset: 0,
-                                        size: NonZeroU64::new(
-                                            phase_indirect_parameters_buffer
-                                                .non_indexed
-                                                .batch_count()
-                                                as u64
-                                                * size_of::<IndirectParametersMetadata>() as u64,
-                                        ),
-                                    },
+                    ) => {
+                        let metadata_size = NonZeroU64::new(
+                            phase_indirect_parameters_buffer.non_indexed.batch_count() as u64
+                                * size_of::<IndirectParametersMetadata>() as u64,
+                        );
+                        let key = BuildIndirectParamsBindGroupKey {
+                            indexed: false,
+                            current_input: current_input_buffer.id(),
+                            metadata: non_indexed_indirect_parameters_metadata_buffer.id(),
+                            metadata_size,
+                            batch_sets: non_indexed_batch_sets_buffer.id(),
+                            build_jobs: indirect_parameters_build_job_buffer.id(),
+                            data: non_indexed_indirect_parameters_data_buffer.id(),
+                        };
+                        Some(caches.build_indirect.get_or_insert(key, || {
+                            render_device.create_bind_group(
+                                "build_non_indexed_indirect_parameters_bind_group",
+                                // The frustum culling bind group is good for occlusion culling
+                                // too. They bind the same buffers.
+                                &pipeline_cache.get_bind_group_layout(
+                                    &pipelines
+                                        .gpu_frustum_culling_build_non_indexed_indirect_params
+                                        .bind_group_layout,
                                 ),
-                                // @group(0) @binding(3) var<storage,
-                                // read_write> indirect_batch_sets:
-                                // array<IndirectBatchSet>;
-                                (3, non_indexed_batch_sets_buffer.as_entire_binding()),
-                                // @group(0) @binding(4) var<uniform>
-                                // indirect_parameters_build_job:
-                                // IndirectParametersBuildJob;
-                                (
-                                    4,
-                                    BindingResource::Buffer(BufferBinding {
-                                        buffer: indirect_parameters_build_job_buffer,
-                                        offset: 0,
-                                        size: NonZeroU64::new(
-                                            size_of::<IndirectParametersBuildJob>() as u64,
-                                        ),
-                                    }),
-                                ),
-                                // @group(0) @binding(5) var<storage,
-                                // read_write> indirect_parameters:
-                                // array<IndirectParametersNonIndexed>;
-                                (
-                                    5,
-                                    non_indexed_indirect_parameters_data_buffer.as_entire_binding(),
-                                ),
-                            )),
-                        ),
-                    ),
+                                &BindGroupEntries::with_indices((
+                                    // @group(0) @binding(0) var<storage>
+                                    // current_input: array<MeshInput>;
+                                    (0, current_input_buffer.as_entire_binding()),
+                                    // @group(0) @binding(1) var<storage>
+                                    // indirect_parameters_metadata:
+                                    // array<IndirectParametersMetadata>;
+                                    //
+                                    // Don't use `as_entire_binding` here; the shader reads
+                                    // the length and `RawBufferVec` overallocates.
+                                    (
+                                        1,
+                                        BufferBinding {
+                                            buffer: non_indexed_indirect_parameters_metadata_buffer,
+                                            offset: 0,
+                                            size: metadata_size,
+                                        },
+                                    ),
+                                    // @group(0) @binding(3) var<storage,
+                                    // read_write> indirect_batch_sets:
+                                    // array<IndirectBatchSet>;
+                                    (3, non_indexed_batch_sets_buffer.as_entire_binding()),
+                                    // @group(0) @binding(4) var<uniform>
+                                    // indirect_parameters_build_job:
+                                    // IndirectParametersBuildJob;
+                                    (
+                                        4,
+                                        BindingResource::Buffer(BufferBinding {
+                                            buffer: indirect_parameters_build_job_buffer,
+                                            offset: 0,
+                                            size: NonZeroU64::new(size_of::<
+                                                IndirectParametersBuildJob,
+                                            >(
+                                            )
+                                                as u64),
+                                        }),
+                                    ),
+                                    // @group(0) @binding(5) var<storage,
+                                    // read_write> indirect_parameters:
+                                    // array<IndirectParametersNonIndexed>;
+                                    (
+                                        5,
+                                        non_indexed_indirect_parameters_data_buffer
+                                            .as_entire_binding(),
+                                    ),
+                                )),
+                            )
+                        }))
+                    }
                     _ => None,
                 },
             },
         );
     }
 
-    commands.insert_resource(build_indirect_parameters_bind_groups);
+    if let Some(existing) = existing {
+        *existing = build_indirect_parameters_bind_groups;
+    } else {
+        commands.insert_resource(build_indirect_parameters_bind_groups);
+    }
 }
 
-/// Creates all bind groups needed to run the `unpack_bins` shader for all the
+/// Creates or reuses all bind groups needed to run the `unpack_bins` shader for all the
 /// phases for a single view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching prepare_preprocess_bind_groups parameters"
+)]
 fn create_bin_unpacking_bind_groups(
     bin_unpacking_bind_groups: &mut BinUnpackingBindGroups,
     render_device: &RenderDevice,
@@ -3308,6 +3690,7 @@ fn create_bin_unpacking_bind_groups(
     phase_instance_buffers: &TypeIdHashMap<UntypedPhaseBatchedInstanceBuffers<MeshUniform>>,
     scene_unpacking_buffers: &SceneUnpackingBuffers,
     view_entity: &RetainedViewEntity,
+    caches: &mut PreprocessBindGroupCaches,
 ) {
     let Some(bin_unpacking_metadata_buffer) =
         scene_unpacking_buffers.bin_unpacking_metadata.buffer()
@@ -3349,7 +3732,7 @@ fn create_bin_unpacking_bind_groups(
             } => non_indexed.buffer(),
         };
 
-        // Create the actual bind groups.
+        // Create or reuse the actual bind groups.
         bin_unpacking_bind_groups.insert(
             SceneUnpackingBuffersKey {
                 phase: *phase_type_id,
@@ -3369,6 +3752,7 @@ fn create_bin_unpacking_bind_groups(
                                 bin_unpacking_metadata_buffer,
                                 indexed_work_item_buffer,
                                 true,
+                                caches,
                             )
                         })
                         .collect(),
@@ -3387,6 +3771,7 @@ fn create_bin_unpacking_bind_groups(
                                 bin_unpacking_metadata_buffer,
                                 non_indexed_work_item_buffer,
                                 false,
+                                caches,
                             )
                         })
                         .collect(),
@@ -3397,8 +3782,12 @@ fn create_bin_unpacking_bind_groups(
     }
 }
 
-/// Creates a bind group for the bin unpacking shader for a single (view, phase,
+/// Creates or reuses a bind group for the bin unpacking shader for a single (view, phase,
 /// mesh indexed-ness) combination.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching prepare_preprocess_bind_groups parameters"
+)]
 fn create_bin_unpacking_bind_group(
     render_device: &RenderDevice,
     preprocess_pipelines: &PreprocessPipelines,
@@ -3407,41 +3796,52 @@ fn create_bin_unpacking_bind_group(
     bin_unpacking_metadata_buffer: &Buffer,
     work_item_buffer: &Buffer,
     indexed: bool,
+    caches: &mut PreprocessBindGroupCaches,
 ) -> ViewPhaseBinUnpackingBindGroup {
-    let bind_group = render_device.create_bind_group(
-        if indexed {
-            "bin unpacking indexed bind group"
-        } else {
-            "bin unpacking non-indexed bind group"
-        },
-        &pipeline_cache
-            .get_bind_group_layout(&preprocess_pipelines.bin_unpacking.bind_group_layout),
-        &BindGroupEntries::sequential((
-            // @group(0) @binding(0) var<uniform>
-            // bin_unpacking_metadata:
-            // BinUnpackingMetadata;
-            BindingResource::Buffer(BufferBinding {
-                buffer: bin_unpacking_metadata_buffer,
-                offset: job.bin_unpacking_metadata_index.uniform_offset() as u64,
-                size: NonZeroU64::new(size_of::<GpuBinUnpackingMetadata>() as u64),
-            }),
-            // @group(0) @binding(1) var<storage>
-            // binned_mesh_instances:
-            // array<BinnedMeshInstance>;
-            job.render_binned_mesh_instance_buffer.as_entire_binding(),
-            // @group(0) @binding(2) var<storage,
-            // read_write> preprocess_work_items:
-            // array<PreprocessWorkItem>;
-            work_item_buffer.as_entire_binding(),
-            // @group(0) @binding(3) var<storage> bin_metadata:
-            // array<BinMetadata>;
-            job.bin_metadata_buffer.as_entire_binding(),
-            // @group(0) @binding(4) var<storage>
-            // bin_index_to_bin_metadata_index: array<u32>;
-            job.bin_index_to_bin_metadata_index_buffer
-                .as_entire_binding(),
-        )),
-    );
+    let key = BinUnpackingBindGroupKey {
+        indexed,
+        metadata_buffer: bin_unpacking_metadata_buffer.id(),
+        render_binned_mesh_instance_buffer: job.render_binned_mesh_instance_buffer.id(),
+        work_item_buffer: work_item_buffer.id(),
+        bin_metadata_buffer: job.bin_metadata_buffer.id(),
+        bin_index_to_bin_metadata_index_buffer: job.bin_index_to_bin_metadata_index_buffer.id(),
+    };
+    let bind_group = caches.bin_unpacking.get_or_insert(key, || {
+        render_device.create_bind_group(
+            if indexed {
+                "bin unpacking indexed bind group"
+            } else {
+                "bin unpacking non-indexed bind group"
+            },
+            &pipeline_cache
+                .get_bind_group_layout(&preprocess_pipelines.bin_unpacking.bind_group_layout),
+            &BindGroupEntries::sequential((
+                // @group(0) @binding(0) var<uniform>
+                // bin_unpacking_metadata:
+                // BinUnpackingMetadata;
+                BindingResource::Buffer(BufferBinding {
+                    buffer: bin_unpacking_metadata_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<GpuBinUnpackingMetadata>() as u64),
+                }),
+                // @group(0) @binding(1) var<storage>
+                // binned_mesh_instances:
+                // array<BinnedMeshInstance>;
+                job.render_binned_mesh_instance_buffer.as_entire_binding(),
+                // @group(0) @binding(2) var<storage,
+                // read_write> preprocess_work_items:
+                // array<PreprocessWorkItem>;
+                work_item_buffer.as_entire_binding(),
+                // @group(0) @binding(3) var<storage> bin_metadata:
+                // array<BinMetadata>;
+                job.bin_metadata_buffer.as_entire_binding(),
+                // @group(0) @binding(4) var<storage>
+                // bin_index_to_bin_metadata_index: array<u32>;
+                job.bin_index_to_bin_metadata_index_buffer
+                    .as_entire_binding(),
+            )),
+        )
+    });
     ViewPhaseBinUnpackingBindGroup {
         metadata_index: job.bin_unpacking_metadata_index,
         bind_group,
@@ -3449,8 +3849,12 @@ fn create_bin_unpacking_bind_group(
     }
 }
 
-/// Creates all bind groups needed to run the `allocate_uniforms` shader for all
+/// Creates or reuses all bind groups needed to run the `allocate_uniforms` shader for all
 /// the phases for a single view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching prepare_preprocess_bind_groups parameters"
+)]
 fn create_uniform_allocation_bind_groups(
     uniform_allocation_bind_groups: &mut UniformAllocationBindGroups,
     render_device: &RenderDevice,
@@ -3459,6 +3863,7 @@ fn create_uniform_allocation_bind_groups(
     indirect_parameters_buffers: &IndirectParametersBuffers,
     scene_unpacking_buffers: &SceneUnpackingBuffers,
     view_entity: &RetainedViewEntity,
+    caches: &mut PreprocessBindGroupCaches,
 ) {
     let Some(uniform_allocation_metadata_buffer) =
         scene_unpacking_buffers.uniform_allocation_metadata.buffer()
@@ -3477,7 +3882,7 @@ fn create_uniform_allocation_bind_groups(
             continue;
         };
 
-        // Create the actual bind groups.
+        // Create or reuse the actual bind groups.
         uniform_allocation_bind_groups.insert(
             SceneUnpackingBuffersKey {
                 phase: *phase_type_id,
@@ -3499,6 +3904,7 @@ fn create_uniform_allocation_bind_groups(
                                     uniform_allocation_metadata_buffer,
                                     indexed_indirect_parameters_metadata_buffer,
                                     true,
+                                    caches,
                                 )
                             })
                             .collect()
@@ -3522,6 +3928,7 @@ fn create_uniform_allocation_bind_groups(
                                     uniform_allocation_metadata_buffer,
                                     non_indexed_indirect_parameters_metadata_buffer,
                                     false,
+                                    caches,
                                 )
                             })
                             .collect()
@@ -3532,8 +3939,12 @@ fn create_uniform_allocation_bind_groups(
     }
 }
 
-/// Creates a bind group for the uniform allocation shader for a single (view,
+/// Creates or reuses a bind group for the uniform allocation shader for a single (view,
 /// phase, mesh indexed-ness) combination.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching prepare_preprocess_bind_groups parameters"
+)]
 fn create_uniform_allocation_bind_group(
     render_device: &RenderDevice,
     preprocess_pipelines: &PreprocessPipelines,
@@ -3542,39 +3953,49 @@ fn create_uniform_allocation_bind_group(
     uniform_allocation_metadata_buffer: &Buffer,
     indirect_parameters_metadata_buffer: &Buffer,
     indexed: bool,
+    caches: &mut PreprocessBindGroupCaches,
 ) -> ViewPhaseUniformAllocationBindGroup {
-    let bind_group = render_device.create_bind_group(
-        if indexed {
-            "uniform allocation indexed bind group"
-        } else {
-            "uniform allocation non-indexed bind group"
-        },
-        &pipeline_cache.get_bind_group_layout(
-            // All the pipelines' bind group layouts should be identical.
-            &preprocess_pipelines
-                .uniform_allocation
-                .local_scan
-                .bind_group_layout,
-        ),
-        &BindGroupEntries::sequential((
-            // @group(0) @binding(0) var<uniform> allocate_uniforms_metadata:
-            // AllocateUniformsMetadata;
-            BindingResource::Buffer(BufferBinding {
-                buffer: uniform_allocation_metadata_buffer,
-                offset: job.uniform_allocation_metadata_index.uniform_offset() as u64,
-                size: NonZeroU64::new(size_of::<GpuUniformAllocationMetadata>() as u64),
-            }),
-            // @group(0) @binding(1) var<storage> bin_metadata:
-            // array<BinMetadata>;
-            job.bin_metadata_buffer.as_entire_binding(),
-            // @group(0) @binding(2) var<storage, read_write>
-            // indirect_parameters_metadata: array<IndirectParametersMetadata>;
-            indirect_parameters_metadata_buffer.as_entire_binding(),
-            // @group(0) @binding(3) var<storage, read_write> fan_buffer:
-            // array<u32>;
-            job.fan_buffer.as_entire_binding(),
-        )),
-    );
+    let key = UniformAllocationBindGroupKey {
+        indexed,
+        metadata_buffer: uniform_allocation_metadata_buffer.id(),
+        bin_metadata_buffer: job.bin_metadata_buffer.id(),
+        indirect_parameters_metadata_buffer: indirect_parameters_metadata_buffer.id(),
+        fan_buffer: job.fan_buffer.id(),
+    };
+    let bind_group = caches.uniform_allocation.get_or_insert(key, || {
+        render_device.create_bind_group(
+            if indexed {
+                "uniform allocation indexed bind group"
+            } else {
+                "uniform allocation non-indexed bind group"
+            },
+            &pipeline_cache.get_bind_group_layout(
+                // All the pipelines' bind group layouts should be identical.
+                &preprocess_pipelines
+                    .uniform_allocation
+                    .local_scan
+                    .bind_group_layout,
+            ),
+            &BindGroupEntries::sequential((
+                // @group(0) @binding(0) var<uniform> allocate_uniforms_metadata:
+                // AllocateUniformsMetadata;
+                BindingResource::Buffer(BufferBinding {
+                    buffer: uniform_allocation_metadata_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<GpuUniformAllocationMetadata>() as u64),
+                }),
+                // @group(0) @binding(1) var<storage> bin_metadata:
+                // array<BinMetadata>;
+                job.bin_metadata_buffer.as_entire_binding(),
+                // @group(0) @binding(2) var<storage, read_write>
+                // indirect_parameters_metadata: array<IndirectParametersMetadata>;
+                indirect_parameters_metadata_buffer.as_entire_binding(),
+                // @group(0) @binding(3) var<storage, read_write> fan_buffer:
+                // array<u32>;
+                job.fan_buffer.as_entire_binding(),
+            )),
+        )
+    });
     ViewPhaseUniformAllocationBindGroup {
         metadata_index: job.uniform_allocation_metadata_index,
         bind_group,

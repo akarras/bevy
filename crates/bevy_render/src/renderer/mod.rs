@@ -2,6 +2,8 @@
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
+#[cfg(not(target_arch = "wasm32"))]
+mod staging_pool;
 mod wgpu_wrapper;
 
 pub use render_context::{
@@ -93,6 +95,8 @@ pub fn render_system(
 
     world.run_schedule(RenderGraph);
 
+    if crate::view::screenshot::has_pending_screenshots(world)
+        || crate::gpu_readback::has_pending_readbacks(world)
     {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
@@ -138,9 +142,8 @@ pub fn render_system(
 }
 
 wgpu_wrapper! {
-    /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
-    #[derive(Resource, Clone)]
-    pub struct RenderQueue(Queue);
+    #[derive(Clone)]
+    struct WgpuQueue(Queue);
 
     /// The handle to the physical device being used for rendering.
     /// See [`Adapter`] for more info.
@@ -154,6 +157,175 @@ wgpu_wrapper! {
     /// The [`AdapterInfo`] of the adapter in use by the renderer.
     #[derive(Resource, Clone)]
     pub struct RenderAdapterInfo(AdapterInfo);
+}
+
+/// This queue is used to enqueue tasks for the GPU to execute asynchronously.
+#[derive(Resource, Clone)]
+pub struct RenderQueue {
+    queue: WgpuQueue,
+    #[cfg(not(target_arch = "wasm32"))]
+    staging_pool: Option<alloc::sync::Arc<staging_pool::BufferStagingPool>>,
+}
+
+impl RenderQueue {
+    /// Creates a new [`RenderQueue`] wrapping a raw [`wgpu::Queue`] without pooled buffer staging.
+    pub fn new(queue: Queue) -> Self {
+        Self {
+            queue: WgpuQueue::new(queue),
+            #[cfg(not(target_arch = "wasm32"))]
+            staging_pool: None,
+        }
+    }
+
+    /// Creates a new [`RenderQueue`] paired with its [`wgpu::Device`] so `write_buffer` calls
+    /// are coalesced through a pooled upload staging ring before submission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_device(queue: Queue, device: wgpu::Device) -> Self {
+        Self {
+            queue: WgpuQueue::new(queue),
+            staging_pool: Some(alloc::sync::Arc::new(staging_pool::BufferStagingPool::new(
+                device,
+            ))),
+        }
+    }
+
+    /// Creates a new [`RenderQueue`] (pooled staging is disabled on wasm32).
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_device(queue: Queue, _device: wgpu::Device) -> Self {
+        Self::new(queue)
+    }
+
+    /// Unwraps the underlying [`wgpu::Queue`], flushing any staged buffer writes first.
+    pub fn into_inner(self) -> Queue {
+        self.flush_staged_writes();
+        self.queue.into_inner()
+    }
+
+    /// Returns `true` if this queue coalesces `write_buffer` calls through a staging pool.
+    #[inline]
+    pub(crate) fn uses_staged_writes(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.staging_pool.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` if any buffer writes are currently staged awaiting submission.
+    #[inline]
+    pub fn has_staged_writes(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.staging_pool {
+            return pool.has_pending();
+        }
+        false
+    }
+
+    /// Checks out a reusable CPU scratch buffer when pooled staging is enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn take_writer_scratch(&self, min_capacity: usize) -> Vec<u8> {
+        if let Some(pool) = &self.staging_pool {
+            return pool.take_scratch_vec(min_capacity);
+        }
+        Vec::with_capacity(min_capacity)
+    }
+
+    /// Commits a writer scratch buffer into the staging pool and recycles its allocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn finish_writer_scratch(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        data: Vec<u8>,
+    ) {
+        if let Some(pool) = &self.staging_pool {
+            pool.finish_scratch_write(&self.queue, buffer, offset, data);
+        } else if !data.is_empty() {
+            self.queue.write_buffer(buffer, offset, &data);
+        }
+    }
+
+    /// Flushes any staged buffer writes to the underlying [`wgpu::Queue`].
+    pub fn flush_staged_writes(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.staging_pool {
+            pool.flush_only(&self.queue);
+        }
+    }
+
+    /// Schedule a write of `data` into `buffer` starting at `offset`.
+    ///
+    /// When initialized with a device on native targets, writes are coalesced into pooled
+    /// upload chunks and encoded before the next [`Self::submit`], avoiding per-call backend
+    /// staging buffer allocation and destruction.
+    #[inline]
+    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.staging_pool {
+            pool.write_buffer(&self.queue, buffer, offset, data);
+            return;
+        }
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
+    /// Writes to `buffer` via a mapped staging view, flushing any prior staged writes to the
+    /// same buffer first to preserve write ordering.
+    #[inline]
+    pub fn write_buffer_with<'a>(
+        &'a self,
+        buffer: &'a wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+    ) -> Option<wgpu::QueueWriteBufferView> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.staging_pool
+            && pool.has_pending_for(buffer)
+        {
+            pool.flush_only(&self.queue);
+        }
+        self.queue.write_buffer_with(buffer, offset, size)
+    }
+
+    /// Submits a series of finished command buffers for execution, prepending any coalesced
+    /// buffer upload copies staged via [`Self::write_buffer`].
+    pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        command_buffers: I,
+    ) -> wgpu::SubmissionIndex {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.staging_pool {
+            return pool.submit(&self.queue, command_buffers);
+        }
+        self.queue.submit(command_buffers)
+    }
+
+    /// Registers a callback to be invoked when all previously submitted work (including any
+    /// staged buffer writes) has completed on the GPU.
+    pub fn on_submitted_work_done<F: FnOnce() + Send + 'static>(&self, callback: F) {
+        self.flush_staged_writes();
+        self.queue.on_submitted_work_done(callback);
+    }
+}
+
+impl core::ops::Deref for RenderQueue {
+    type Target = Queue;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.queue
+    }
+}
+
+impl core::ops::DerefMut for RenderQueue {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.queue
+    }
 }
 
 const GPU_NOT_FOUND_ERROR_MESSAGE: &str = if cfg!(target_os = "linux") {
@@ -376,9 +548,10 @@ pub async fn initialize_renderer(
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
+    let render_queue = RenderQueue::with_device(queue, device.clone());
     RenderResources(
         RenderDevice::from(device),
-        RenderQueue::new(queue),
+        render_queue,
         RenderAdapterInfo::new(adapter_info),
         RenderAdapter::new(adapter),
         RenderInstance::new(instance),

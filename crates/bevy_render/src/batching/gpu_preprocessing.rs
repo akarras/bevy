@@ -2765,10 +2765,11 @@ pub fn write_batched_instance_buffers<GFBD>(
         }
     }
 
-    // Stay serial only when there is a single thread/task or both task count and work volume
-    // are small (avoiding ComputeTaskPool wakeup overhead without disabling parallelism for
-    // large scenes that have <= 8 active render phases).
-    if ComputeTaskPool::get().thread_num() <= 1
+    // Stay serial when using pooled staged writes (each write is a fast memcpy into a shared
+    // buffer, so task-pool wakeups only add synchronization overhead), or when there is a single
+    // thread/task or both task count and work volume are small.
+    if render_queue.uses_staged_writes()
+        || ComputeTaskPool::get().thread_num() <= 1
         || buffer_task_count <= 1
         || (buffer_task_count <= 8 && work_item_count < 256)
     {
@@ -3014,24 +3015,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                 continue;
             };
 
-            // Write the various buffers to the GPU.
-
+            // Upload only dirty buffers for this batch set to the GPU.
             batch_set
                 .gpu_buffers
-                .render_binned_mesh_instance_buffer
-                .write_buffer(&render_device, &render_queue);
-            batch_set
-                .gpu_buffers
-                .bin_metadata_buffer
-                .write_buffer(&render_device, &render_queue);
-            batch_set
-                .gpu_buffers
-                .fan_buffer
-                .write_buffer(&render_device);
-            batch_set
-                .gpu_buffers
-                .bin_index_to_bin_metadata_index_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffers(&render_device, &render_queue);
 
             let (
                 Some(render_bin_entry_buffer),
@@ -3184,9 +3171,11 @@ pub fn write_indirect_parameters_buffers(
         })
         .sum();
 
-    // Stay serial only when there is a single thread/phase or both phase count and total work
-    // volume are small.
-    if ComputeTaskPool::get().thread_num() <= 1
+    // Stay serial when using pooled staged writes (each write is a fast memcpy into a shared
+    // buffer), or when there is a single thread/phase or both phase count and total work volume
+    // are small.
+    if render_queue.uses_staged_writes()
+        || ComputeTaskPool::get().thread_num() <= 1
         || indirect_parameters_buffers.len() <= 1
         || (indirect_parameters_buffers.len() <= 8 && total_items < 256)
     {

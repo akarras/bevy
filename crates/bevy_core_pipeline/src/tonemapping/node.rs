@@ -9,7 +9,8 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         BindGroup, BindGroupEntries, BufferId, LoadOp, Operations, PipelineCache,
-        RenderPassColorAttachment, RenderPassDescriptor, StoreOp, TextureFormat, TextureViewId,
+        RenderPassColorAttachment, RenderPassDescriptor, SamplerId, StoreOp, TextureFormat,
+        TextureViewId,
     },
     renderer::{RenderContext, ViewQuery},
     texture::{FallbackImage, GpuImage},
@@ -18,11 +19,20 @@ use bevy_render::{
 
 use super::{get_lut_bindings, Tonemapping};
 
+/// Two-slot ping-pong cache of a view's tonemapping bind groups (post-processing writes
+/// alternate between `ViewTarget`'s `a` and `b` textures across frames).
+#[derive(Default)]
+pub struct CachedTonemappingBindGroups {
+    slots: [Option<CachedTonemappingBindGroup>; 2],
+    next_slot: usize,
+}
+
 /// A view's cached tonemapping bind group and the inputs it was created from.
-pub struct CachedTonemappingBindGroup {
+struct CachedTonemappingBindGroup {
     view_uniforms: BufferId,
     source: TextureViewId,
     lut: TextureViewId,
+    lut_sampler: SamplerId,
     tonemapping: Tonemapping,
     bind_group: BindGroup,
 }
@@ -43,7 +53,7 @@ pub fn tonemapping(
     gt7_params_uniforms: Res<ComponentUniforms<Gt7ParamsUniform>>,
     tonemapping_luts: Res<TonemappingLuts>,
     pass_views: Query<(), With<ViewTonemappingPipeline>>,
-    mut cache: Local<EntityHashMap<CachedTonemappingBindGroup>>,
+    mut cache: Local<EntityHashMap<CachedTonemappingBindGroups>>,
     mut gt7_params_cache: Local<Option<(BufferId, BindGroup)>>,
     mut ctx: RenderContext,
 ) {
@@ -92,44 +102,53 @@ pub fn tonemapping(
     let destination = post_process.destination;
 
     let tonemapping = view_tonemapping_pipeline.method;
-    let valid = cache.get(&view_entity).is_some_and(|cached| {
-        view_uniforms_id == cached.view_uniforms
-            && source.id() == cached.source
-            && cached.lut != fallback_image.d3.texture_view.id()
-            && cached.tonemapping == tonemapping
-    });
-    if !valid {
-        let lut_bindings = get_lut_bindings(
-            &gpu_images,
-            &tonemapping_luts,
-            &tonemapping,
-            &fallback_image,
-        );
-
-        let bind_group = ctx.render_device().create_bind_group(
-            None,
-            &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
-            &BindGroupEntries::sequential((
-                view_uniforms_buffer,
-                source,
-                &tonemapping_pipeline.sampler,
-                lut_bindings.0,
-                lut_bindings.1,
-            )),
-        );
-
-        cache.insert(
-            view_entity,
-            CachedTonemappingBindGroup {
+    let lut_bindings = get_lut_bindings(
+        &gpu_images,
+        &tonemapping_luts,
+        &tonemapping,
+        &fallback_image,
+    );
+    let lut_id = lut_bindings.0.id();
+    let lut_sampler_id = lut_bindings.1.id();
+    let source_id = source.id();
+    let view_cache = cache.entry(view_entity).or_default();
+    let slot_idx = view_cache
+        .slots
+        .iter()
+        .position(|slot| {
+            slot.as_ref().is_some_and(|cached| {
+                view_uniforms_id == cached.view_uniforms
+                    && source_id == cached.source
+                    && cached.lut == lut_id
+                    && cached.lut_sampler == lut_sampler_id
+                    && cached.tonemapping == tonemapping
+            })
+        })
+        .unwrap_or_else(|| {
+            let bind_group = ctx.render_device().create_bind_group(
+                "tonemapping_bind_group",
+                &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+                &BindGroupEntries::sequential((
+                    view_uniforms_buffer,
+                    source,
+                    &tonemapping_pipeline.sampler,
+                    lut_bindings.0,
+                    lut_bindings.1,
+                )),
+            );
+            let idx = view_cache.next_slot;
+            view_cache.next_slot = 1 - idx;
+            view_cache.slots[idx] = Some(CachedTonemappingBindGroup {
                 view_uniforms: view_uniforms_id,
-                source: source.id(),
-                lut: lut_bindings.0.id(),
+                source: source_id,
+                lut: lut_id,
+                lut_sampler: lut_sampler_id,
                 tonemapping,
                 bind_group,
-            },
-        );
-    }
-    let bind_group = &cache[&view_entity].bind_group;
+            });
+            idx
+        });
+    let bind_group = &view_cache.slots[slot_idx].as_ref().unwrap().bind_group;
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),

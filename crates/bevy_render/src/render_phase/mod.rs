@@ -243,6 +243,18 @@ pub struct RenderMultidrawableBatchSetGpuBuffers {
     /// A temporary buffer used to store intermediate sums during the uniform
     /// allocation phase.
     pub fan_buffer: UninitBufferVec<u32>,
+
+    /// Whether `render_binned_mesh_instance_buffer` has CPU-side modifications
+    /// that have not yet been uploaded to the GPU.
+    pub(crate) render_binned_mesh_instance_buffer_dirty: bool,
+
+    /// Whether `bin_metadata_buffer` has CPU-side modifications that have not
+    /// yet been uploaded to the GPU.
+    pub(crate) bin_metadata_buffer_dirty: bool,
+
+    /// Whether `bin_index_to_bin_metadata_index_buffer` has CPU-side
+    /// modifications that have not yet been uploaded to the GPU.
+    pub(crate) bin_index_to_bin_metadata_index_buffer_dirty: bool,
 }
 
 impl RenderMultidrawableBatchSetGpuBuffers {
@@ -263,6 +275,41 @@ impl RenderMultidrawableBatchSetGpuBuffers {
             bin_metadata_buffer,
             bin_index_to_bin_metadata_index_buffer,
             fan_buffer,
+            render_binned_mesh_instance_buffer_dirty: false,
+            bin_metadata_buffer_dirty: false,
+            bin_index_to_bin_metadata_index_buffer_dirty: false,
+        }
+    }
+
+    /// Uploads any dirty CPU-side buffers for this batch set to the GPU and
+    /// materializes `fan_buffer` if needed.
+    pub(crate) fn write_buffers(
+        &mut self,
+        render_device: &RenderDevice,
+        render_queue: &crate::renderer::RenderQueue,
+    ) {
+        if self.render_binned_mesh_instance_buffer_dirty
+            || self.render_binned_mesh_instance_buffer.buffer().is_none()
+        {
+            self.render_binned_mesh_instance_buffer
+                .write_buffer(render_device, render_queue);
+            self.render_binned_mesh_instance_buffer_dirty = false;
+        }
+        if self.bin_metadata_buffer_dirty || self.bin_metadata_buffer.buffer().is_none() {
+            self.bin_metadata_buffer
+                .write_buffer(render_device, render_queue);
+            self.bin_metadata_buffer_dirty = false;
+        }
+        self.fan_buffer.write_buffer(render_device);
+        if self.bin_index_to_bin_metadata_index_buffer_dirty
+            || self
+                .bin_index_to_bin_metadata_index_buffer
+                .buffer()
+                .is_none()
+        {
+            self.bin_index_to_bin_metadata_index_buffer
+                .write_buffer(render_device, render_queue);
+            self.bin_index_to_bin_metadata_index_buffer_dirty = false;
         }
     }
 
@@ -302,6 +349,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         // Place the entry in the instance buffer at the proper spot.
         self.render_binned_mesh_instance_buffer.values_mut()
             [render_binned_mesh_instance_buffer_index.0 as usize] = gpu_render_bin_entry;
+        self.render_binned_mesh_instance_buffer_dirty = true;
 
         let bin_metadata_index =
             self.bin_index_to_bin_metadata_index_buffer.values()[bin_index.0 as usize];
@@ -311,6 +359,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         // corrupt the bins.
         if maybe_previous_binned_mesh_instance_buffer_index.is_none() {
             self.bin_metadata_buffer.values_mut()[bin_metadata_index as usize].instance_count += 1;
+            self.bin_metadata_buffer_dirty = true;
         }
         debug_assert_eq!(
             self.bin_metadata_buffer.values()[bin_metadata_index as usize].instance_count as usize,
@@ -347,6 +396,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         let bin_metadata_index =
             self.bin_index_to_bin_metadata_index_buffer.values()[bin_index.0 as usize];
         self.bin_metadata_buffer.values_mut()[bin_metadata_index as usize].instance_count -= 1;
+        self.bin_metadata_buffer_dirty = true;
         debug_assert_eq!(
             self.bin_metadata_buffer.values()[bin_metadata_index as usize].instance_count as usize,
             bin.entity_to_binned_mesh_instance_index.len()
@@ -357,6 +407,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         // requires use of `swap_remove`.
         self.render_binned_mesh_instance_buffer
             .swap_remove(removed_instance_index.0 as usize);
+        self.render_binned_mesh_instance_buffer_dirty = true;
 
         // If an entity was displaced (i.e. has a new binned mesh instance index
         // now), then return that to the caller so that they can perform
@@ -671,6 +722,7 @@ where
                 instance_count: 0,
                 bin_index: bin_index.0,
             }) as u32);
+        self.gpu_buffers.bin_metadata_buffer_dirty = true;
 
         if bin_index.0
             == self
@@ -686,6 +738,8 @@ where
                 .bin_index_to_bin_metadata_index_buffer
                 .set(bin_index.0, bin_metadata_index.0);
         }
+        self.gpu_buffers
+            .bin_index_to_bin_metadata_index_buffer_dirty = true;
     }
 
     /// A helper method that removes a bin if it just became empty.
@@ -710,12 +764,15 @@ where
         self.gpu_buffers
             .bin_index_to_bin_metadata_index_buffer
             .values_mut()[bin_index.0 as usize] = u32::MAX;
+        self.gpu_buffers
+            .bin_index_to_bin_metadata_index_buffer_dirty = true;
 
         // Remove the metadata.
         let old_bin_metadata = self
             .gpu_buffers
             .bin_metadata_buffer
             .swap_remove(old_bin_metadata_index.0 as usize);
+        self.gpu_buffers.bin_metadata_buffer_dirty = true;
         debug_assert_eq!(old_bin_metadata.bin_index, bin_index.0);
         if let Some(displaced_metadata) = self
             .gpu_buffers
@@ -2829,5 +2886,209 @@ mod tests {
             }
             assert_eq!(batch_set.instance_count, total_instance_count);
         }
+    }
+
+    #[test]
+    fn multidrawable_batch_set_tracks_dirty_gpu_buffers() {
+        use super::{
+            BinnedPhaseItem, DrawFunctionId, InputUniformIndex, PhaseItem, PhaseItemBatchSetKey,
+            PhaseItemExtraIndex, RenderMultidrawableBatchSet,
+        };
+        use crate::{renderer::RenderDevice, sync_world::MainEntity};
+        use bevy_ecs::entity::{Entity, EntityIndex};
+        use core::ops::Range;
+        use wgpu::{
+            BackendOptions, Backends, DeviceDescriptor, Features, Instance, InstanceDescriptor,
+            InstanceFlags, Limits, NoopBackendOptions, RequestAdapterOptions,
+        };
+
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::NOOP,
+            flags: InstanceFlags::default(),
+            memory_budget_thresholds: Default::default(),
+            display: None,
+            backend_options: BackendOptions {
+                noop: NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        });
+        let adapter =
+            bevy_tasks::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+                .expect("noop adapter");
+        let (device, queue) = bevy_tasks::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::empty(),
+            required_limits: Limits::default(),
+            ..Default::default()
+        }))
+        .expect("noop device");
+        let render_queue = crate::renderer::RenderQueue::with_device(queue, device.clone());
+        let render_device = RenderDevice::from(device);
+
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct TestBinKey(u32);
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct TestBatchSetKey;
+
+        impl PhaseItemBatchSetKey for TestBatchSetKey {
+            fn indexed(&self) -> bool {
+                true
+            }
+        }
+
+        struct TestItem;
+        impl PhaseItem for TestItem {
+            #[inline]
+            fn entity(&self) -> Entity {
+                unimplemented!()
+            }
+            #[inline]
+            fn main_entity(&self) -> MainEntity {
+                unimplemented!()
+            }
+            #[inline]
+            fn draw_function(&self) -> DrawFunctionId {
+                unimplemented!()
+            }
+            #[inline]
+            fn batch_range(&self) -> &Range<u32> {
+                unimplemented!()
+            }
+            #[inline]
+            fn batch_range_mut(&mut self) -> &mut Range<u32> {
+                unimplemented!()
+            }
+            #[inline]
+            fn extra_index(&self) -> PhaseItemExtraIndex {
+                unimplemented!()
+            }
+            #[inline]
+            fn batch_range_and_extra_index_mut(
+                &mut self,
+            ) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+                unimplemented!()
+            }
+        }
+        impl BinnedPhaseItem for TestItem {
+            type BinKey = TestBinKey;
+            type BatchSetKey = TestBatchSetKey;
+            fn new(
+                _: Self::BatchSetKey,
+                _: Self::BinKey,
+                _: (Entity, MainEntity),
+                _: Range<u32>,
+                _: PhaseItemExtraIndex,
+            ) -> Self {
+                Self
+            }
+        }
+
+        let mut batch_set = RenderMultidrawableBatchSet::<TestItem>::new();
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(!batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
+
+        let e0 = MainEntity::from(Entity::from_index(EntityIndex::from_raw_u32(1).unwrap()));
+        let e1 = MainEntity::from(Entity::from_index(EntityIndex::from_raw_u32(2).unwrap()));
+
+        // First insert creates a new bin and marks all three buffers dirty.
+        batch_set.insert(TestBinKey(0), e0, InputUniformIndex(10));
+        assert!(
+            batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
+
+        batch_set
+            .gpu_buffers
+            .write_buffers(&render_device, &render_queue);
+        assert!(render_queue.has_staged_writes());
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(!batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
+        render_queue.flush_staged_writes();
+        assert!(!render_queue.has_staged_writes());
+
+        // Steady-state frame with no mutations performs zero uploads.
+        batch_set
+            .gpu_buffers
+            .write_buffers(&render_device, &render_queue);
+        assert!(!render_queue.has_staged_writes());
+
+        // Inserting into an existing bin dirties instances and metadata, not the bin-index map.
+        batch_set.insert(TestBinKey(0), e1, InputUniformIndex(11));
+        assert!(
+            batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
+        batch_set
+            .gpu_buffers
+            .write_buffers(&render_device, &render_queue);
+        assert!(render_queue.has_staged_writes());
+        render_queue.flush_staged_writes();
+
+        // Removing one of two entities dirties instances and metadata, not the bin-index map.
+        batch_set.remove(e1, &TestBinKey(0));
+        assert!(
+            batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            !batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
+        batch_set
+            .gpu_buffers
+            .write_buffers(&render_device, &render_queue);
+        render_queue.flush_staged_writes();
+
+        // Removing the last entity empties the bin and dirties all three buffers.
+        batch_set.remove(e0, &TestBinKey(0));
+        assert!(
+            batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer_dirty
+        );
+        assert!(batch_set.gpu_buffers.bin_metadata_buffer_dirty);
+        assert!(
+            batch_set
+                .gpu_buffers
+                .bin_index_to_bin_metadata_index_buffer_dirty
+        );
     }
 }
