@@ -973,22 +973,41 @@ pub fn prepare_mesh2d_view_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     mesh2d_pipeline: Res<Mesh2dPipeline>,
     view_uniforms: Res<ViewUniforms>,
-    views: Query<(Entity, &Tonemapping), (With<ExtractedView>, With<Camera2d>)>,
+    mut views: Query<
+        (Entity, &Tonemapping, Option<&mut Mesh2dViewBindGroup>),
+        (With<ExtractedView>, With<Camera2d>),
+    >,
     globals_buffer: Res<GlobalsBuffer>,
     tonemapping_luts: Res<TonemappingLuts>,
     images: Res<RenderAssets<GpuImage>>,
     fallback_image: Res<FallbackImage>,
+    mut cache: Local<
+        bevy_ecs::entity::EntityHashMap<(BufferId, BufferId, TextureViewId, SamplerId)>,
+    >,
 ) {
-    let (Some(view_binding), Some(globals)) = (
+    let (Some(view_buffer), Some(view_binding), Some(globals_buffer_raw), Some(globals)) = (
+        view_uniforms.uniforms.buffer(),
         view_uniforms.uniforms.binding(),
+        globals_buffer.buffer.buffer(),
         globals_buffer.buffer.binding(),
     ) else {
         return;
     };
 
-    for (entity, tonemapping) in &views {
+    cache.retain(|entity, _| views.contains(*entity));
+
+    for (entity, tonemapping, existing_bind_group) in &mut views {
         let lut_bindings =
             get_lut_bindings(&images, &tonemapping_luts, tonemapping, &fallback_image);
+        let key = (
+            view_buffer.id(),
+            globals_buffer_raw.id(),
+            lut_bindings.0.id(),
+            lut_bindings.1.id(),
+        );
+        if existing_bind_group.is_some() && cache.get(&entity) == Some(&key) {
+            continue;
+        }
         let view_bind_group = render_device.create_bind_group(
             "mesh2d_view_bind_group",
             &pipeline_cache.get_bind_group_layout(&mesh2d_pipeline.view_layout),
@@ -999,10 +1018,15 @@ pub fn prepare_mesh2d_view_bind_groups(
                 lut_bindings.1,
             )),
         );
+        cache.insert(entity, key);
 
-        commands.entity(entity).insert(Mesh2dViewBindGroup {
-            value: view_bind_group,
-        });
+        if let Some(mut existing) = existing_bind_group {
+            existing.value = view_bind_group;
+        } else {
+            commands.entity(entity).insert(Mesh2dViewBindGroup {
+                value: view_bind_group,
+            });
+        }
     }
 }
 

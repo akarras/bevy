@@ -536,27 +536,42 @@ pub fn prepare_sprite_view_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     sprite_pipeline: Res<SpritePipeline>,
     view_uniforms: Res<ViewUniforms>,
-    views: Query<(Entity, &Tonemapping), With<ExtractedView>>,
+    mut views: Query<(Entity, &Tonemapping, Option<&mut SpriteViewBindGroup>), With<ExtractedView>>,
     tonemapping_luts: Res<TonemappingLuts>,
     images: Res<RenderAssets<GpuImage>>,
     fallback_image: Res<FallbackImage>,
+    mut cache: Local<bevy_ecs::entity::EntityHashMap<(BufferId, TextureViewId, SamplerId)>>,
 ) {
-    let Some(view_binding) = view_uniforms.uniforms.binding() else {
+    let (Some(view_buffer), Some(view_binding)) = (
+        view_uniforms.uniforms.buffer(),
+        view_uniforms.uniforms.binding(),
+    ) else {
         return;
     };
 
-    for (entity, tonemapping) in &views {
+    cache.retain(|entity, _| views.contains(*entity));
+
+    for (entity, tonemapping, existing_bind_group) in &mut views {
         let lut_bindings =
             get_lut_bindings(&images, &tonemapping_luts, tonemapping, &fallback_image);
+        let key = (view_buffer.id(), lut_bindings.0.id(), lut_bindings.1.id());
+        if existing_bind_group.is_some() && cache.get(&entity) == Some(&key) {
+            continue;
+        }
         let view_bind_group = render_device.create_bind_group(
             "mesh2d_view_bind_group",
             &pipeline_cache.get_bind_group_layout(&sprite_pipeline.view_layout),
             &BindGroupEntries::sequential((view_binding.clone(), lut_bindings.0, lut_bindings.1)),
         );
+        cache.insert(entity, key);
 
-        commands.entity(entity).insert(SpriteViewBindGroup {
-            value: view_bind_group,
-        });
+        if let Some(mut existing) = existing_bind_group {
+            existing.value = view_bind_group;
+        } else {
+            commands.entity(entity).insert(SpriteViewBindGroup {
+                value: view_bind_group,
+            });
+        }
     }
 }
 

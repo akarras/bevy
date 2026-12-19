@@ -153,7 +153,11 @@ pub fn camera_driver(
 
     let mut camera_windows = EntityHashSet::default();
 
-    let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>();
+    let has_auxiliary_views = root_views
+        .iter()
+        .any(|view| matches!(view, RootView::Auxiliary(_)));
+    let diagnostics_enabled =
+        has_auxiliary_views && world.contains_resource::<DiagnosticsRecorder>();
     let mut reached_root_camera = false;
     if diagnostics_enabled {
         let device = world.resource::<RenderDevice>().clone();

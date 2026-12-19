@@ -165,6 +165,7 @@ impl ExtractedWindow {
 
     pub fn present(&mut self, queue: &RenderQueue) {
         if let Some(surface_texture) = self.swap_chain_texture.take() {
+            queue.flush_staged_writes();
             // TODO(clean): winit docs recommends calling pre_present_notify before this.
             // though `present()` doesn't present the frame, it schedules it to be presented
             // by wgpu.

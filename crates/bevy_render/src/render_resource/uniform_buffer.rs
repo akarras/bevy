@@ -301,15 +301,33 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         }
 
         if let Some(buffer) = self.buffer.as_deref() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if queue.uses_staged_writes() {
+                let scratch = queue.take_writer_scratch(size as usize);
+                return Some(DynamicUniformBufferWriter {
+                    inner: DynamicUniformBufferWriterInner::Staged(StagedUniformBufferWriter {
+                        queue: queue.clone(),
+                        buffer: buffer.clone(),
+                        buffer_writer: Some(encase::DynamicUniformBuffer::new_with_alignment(
+                            scratch,
+                            alignment.get(),
+                        )),
+                    }),
+                    _marker: PhantomData,
+                });
+            }
+
             let buffer_view =
                 queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(buffer.size())?)?;
             Some(DynamicUniformBufferWriter {
-                buffer: encase::DynamicUniformBuffer::new_with_alignment(
-                    QueueWriteBufferViewWrapper {
-                        capacity: capacity as usize,
-                        buffer_view,
-                    },
-                    alignment.get(),
+                inner: DynamicUniformBufferWriterInner::Direct(
+                    encase::DynamicUniformBuffer::new_with_alignment(
+                        QueueWriteBufferViewWrapper {
+                            capacity: capacity as usize,
+                            buffer_view,
+                        },
+                        alignment.get(),
+                    ),
                 ),
                 _marker: PhantomData,
             })
@@ -359,13 +377,45 @@ impl<T: ShaderType + WriteInto> DynamicUniformBuffer<T> {
 ///
 /// For more information, see [`DynamicUniformBuffer::get_writer`].
 pub struct DynamicUniformBufferWriter<T> {
-    buffer: encase::DynamicUniformBuffer<QueueWriteBufferViewWrapper>,
+    inner: DynamicUniformBufferWriterInner,
     _marker: PhantomData<fn() -> T>,
+}
+
+enum DynamicUniformBufferWriterInner {
+    Direct(encase::DynamicUniformBuffer<QueueWriteBufferViewWrapper>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Staged(StagedUniformBufferWriter),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedUniformBufferWriter {
+    queue: RenderQueue,
+    buffer: wgpu::Buffer,
+    buffer_writer: Option<encase::DynamicUniformBuffer<Vec<u8>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedUniformBufferWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.buffer_writer.take() {
+            let bytes = writer.into_inner();
+            self.queue.finish_writer_scratch(&self.buffer, 0, bytes);
+        }
+    }
 }
 
 impl<T: ShaderType + WriteInto> DynamicUniformBufferWriter<T> {
     pub fn write(&mut self, value: &T) -> u32 {
-        self.buffer.write(value).unwrap() as u32
+        match &mut self.inner {
+            DynamicUniformBufferWriterInner::Direct(buffer) => buffer.write(value).unwrap() as u32,
+            #[cfg(not(target_arch = "wasm32"))]
+            DynamicUniformBufferWriterInner::Staged(staged) => staged
+                .buffer_writer
+                .as_mut()
+                .expect("staged writer still active")
+                .write(value)
+                .unwrap() as u32,
+        }
     }
 }
 

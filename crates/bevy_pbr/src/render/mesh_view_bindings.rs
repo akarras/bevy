@@ -652,11 +652,17 @@ enum BoundResourceId {
     Sampler(SamplerId),
 }
 
+struct CachedMeshViewMainSlot {
+    layout_key: MeshPipelineViewLayoutKey,
+    resources: Vec<(u32, BoundResourceId)>,
+    bind_group: BindGroup,
+}
+
 struct CachedMeshViewBindGroup {
     layout_key: MeshPipelineViewLayoutKey,
-    main_resources: Vec<(u32, BoundResourceId)>,
+    main_slots: [Option<CachedMeshViewMainSlot>; 2],
+    main_next_slot: usize,
     binding_array_resources: Vec<(u32, BoundResourceId)>,
-    main: BindGroup,
     binding_array: BindGroup,
 }
 
@@ -1230,27 +1236,38 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            let (main_hit, binding_array_hit) = match bind_group_cache.views.get(&entity) {
-                Some(cached) if cached.layout_key == layout_key => (
-                    cached.main_resources == bind_group_cache.main_resources_scratch,
-                    cached.binding_array_resources
-                        == bind_group_cache.binding_array_resources_scratch,
-                ),
-                _ => (false, false),
+            let (main_hit_slot, binding_array_hit) = match bind_group_cache.views.get(&entity) {
+                Some(cached) => {
+                    let main_slot = cached.main_slots.iter().position(|slot| {
+                        slot.as_ref().is_some_and(|entry| {
+                            entry.layout_key == layout_key
+                                && entry.resources == bind_group_cache.main_resources_scratch
+                        })
+                    });
+                    let ba_hit = cached.layout_key == layout_key
+                        && cached.binding_array_resources
+                            == bind_group_cache.binding_array_resources_scratch;
+                    (main_slot, ba_hit)
+                }
+                None => (None, false),
             };
 
             let need_empty = bind_group_cache.empty.is_none();
-            if main_hit && binding_array_hit && !need_empty {
+            if let (Some(slot_idx), true, false) = (main_hit_slot, binding_array_hit, need_empty) {
+                let cached = &bind_group_cache.views[&entity];
+                let cached_main = &cached.main_slots[slot_idx].as_ref().unwrap().bind_group;
                 if let Some(mut existing) = existing_bind_group {
                     if existing.main_offsets != offsets {
                         existing.main_offsets = offsets;
                     }
+                    if existing.main.id() != cached_main.id() {
+                        existing.main = cached_main.clone();
+                    }
                 } else {
-                    let cached = &bind_group_cache.views[&entity];
                     let empty = bind_group_cache.empty.as_ref().unwrap().clone();
                     commands.entity(entity).insert((MeshViewBindGroup {
                         main_offsets: offsets,
-                        main: cached.main.clone(),
+                        main: cached_main.clone(),
                         binding_array: cached.binding_array.clone(),
                         empty,
                     },));
@@ -1270,19 +1287,41 @@ pub fn prepare_mesh_view_bind_groups(
 
                 let (main, binding_array) = match bind_group_cache.views.get_mut(&entity) {
                     Some(cached) => {
-                        cached.layout_key = layout_key;
-                        if !main_hit {
-                            cached.main = render_device.create_bind_group(
+                        let main = if let Some(slot_idx) = main_hit_slot {
+                            cached.main_slots[slot_idx]
+                                .as_ref()
+                                .unwrap()
+                                .bind_group
+                                .clone()
+                        } else {
+                            let bg = render_device.create_bind_group(
                                 "mesh_view_bind_group",
                                 &pipeline_cache.get_bind_group_layout(&layout.main_layout),
                                 &entries,
                             );
-                            cached.main_resources.clear();
-                            cached
-                                .main_resources
-                                .extend_from_slice(&bind_group_cache.main_resources_scratch);
-                        }
+                            let idx = cached.main_next_slot;
+                            cached.main_next_slot = 1 - idx;
+                            match &mut cached.main_slots[idx] {
+                                Some(slot) => {
+                                    slot.layout_key = layout_key;
+                                    slot.resources.clear();
+                                    slot.resources.extend_from_slice(
+                                        &bind_group_cache.main_resources_scratch,
+                                    );
+                                    slot.bind_group = bg.clone();
+                                }
+                                None => {
+                                    cached.main_slots[idx] = Some(CachedMeshViewMainSlot {
+                                        layout_key,
+                                        resources: bind_group_cache.main_resources_scratch.clone(),
+                                        bind_group: bg.clone(),
+                                    });
+                                }
+                            }
+                            bg
+                        };
                         if !binding_array_hit {
+                            cached.layout_key = layout_key;
                             cached.binding_array = render_device.create_bind_group(
                                 "mesh_view_bind_group_binding_array",
                                 &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
@@ -1293,7 +1332,7 @@ pub fn prepare_mesh_view_bind_groups(
                                 &bind_group_cache.binding_array_resources_scratch,
                             );
                         }
-                        (cached.main.clone(), cached.binding_array.clone())
+                        (main, cached.binding_array.clone())
                     }
                     None => {
                         let main = render_device.create_bind_group(
@@ -1310,11 +1349,18 @@ pub fn prepare_mesh_view_bind_groups(
                             entity,
                             CachedMeshViewBindGroup {
                                 layout_key,
-                                main_resources: bind_group_cache.main_resources_scratch.clone(),
+                                main_slots: [
+                                    Some(CachedMeshViewMainSlot {
+                                        layout_key,
+                                        resources: bind_group_cache.main_resources_scratch.clone(),
+                                        bind_group: main.clone(),
+                                    }),
+                                    None,
+                                ],
+                                main_next_slot: 1,
                                 binding_array_resources: bind_group_cache
                                     .binding_array_resources_scratch
                                     .clone(),
-                                main: main.clone(),
                                 binding_array: binding_array.clone(),
                             },
                         );
