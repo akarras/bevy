@@ -44,7 +44,9 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, AssetId};
 use bevy_camera::{Camera3d, Hdr};
 use bevy_core_pipeline::{
-    core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
+    core_3d::{
+        main_opaque_pass_3d, main_transparent_pass_3d, Core3dMsaaColorUsage, Core3dMsaaPlanSystems,
+    },
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
@@ -52,7 +54,7 @@ use bevy_ecs::{
     entity::Entity,
     query::{Changed, With},
     schedule::IntoScheduleConfigs,
-    system::{Commands, Query},
+    system::{Commands, Query, ResMut},
 };
 use bevy_light::{atmosphere::ScatteringMedium, Atmosphere};
 use bevy_math::{Mat4, Quat, UVec2, UVec3, Vec3};
@@ -63,6 +65,7 @@ use bevy_render::{
     renderer::RenderDevice,
     sync_component::{SyncComponent, SyncComponentPlugin},
     sync_world::RenderEntity,
+    view::ExtractedView,
     Extract, ExtractSchedule, RenderStartup,
 };
 use bevy_render::{
@@ -173,6 +176,7 @@ impl Plugin for AtmospherePlugin {
                 (
                     configure_camera_depth_usages.in_set(RenderSystems::PrepareViews),
                     queue_render_sky_pipelines.in_set(RenderSystems::Queue),
+                    mark_atmosphere_msaa_color_usage.in_set(Core3dMsaaPlanSystems),
                     prepare_atmosphere_textures.in_set(RenderSystems::PrepareResources),
                     prepare_probe_textures
                         .in_set(RenderSystems::PrepareResources)
@@ -198,6 +202,20 @@ impl Plugin for AtmospherePlugin {
                         .before(main_transparent_pass_3d),
                 ),
             );
+    }
+}
+
+fn mark_atmosphere_msaa_color_usage(
+    msaa_usage: Option<ResMut<Core3dMsaaColorUsage>>,
+    views: Query<&ExtractedView, With<RenderSkyPipelineId>>,
+) {
+    let Some(mut msaa_usage) = msaa_usage else {
+        return;
+    };
+    for view in &views {
+        msaa_usage
+            .msaa_pass_after_opaque
+            .insert(view.retained_view_entity);
     }
 }
 

@@ -181,9 +181,7 @@ pub fn render_sky(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let command_encoder = ctx.command_encoder();
-
-    let mut render_sky_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
+    let mut render_sky_pass = ctx.begin_render_pass(RenderPassDescriptor {
         label: Some("render_sky"),
         color_attachments: &[Some(view_target.get_color_attachment())],
         depth_stencil_attachment: None,

@@ -142,6 +142,42 @@ fn sample_shadow_map_castano_thirteen(light_local: vec2<f32>, depth: f32, array_
     return sum * (1.0 / 144.0);
 }
 
+/// 4-fetch hardware 2x2 PCF tent filter (Castano 3x3 tent, 55% fewer texture fetches than
+/// `sample_shadow_map_castano_thirteen` while keeping a smooth continuous penumbra).
+/// https://web.archive.org/web/20230210095515/http://the-witness.net/news/2013/09/shadow-mapping-summary-part-1
+fn sample_shadow_map_tent_four(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
+    let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let inv_shadow_map_size = 1.0 / shadow_map_size;
+
+    let uv = light_local * shadow_map_size;
+    var base_uv = floor(uv + 0.5);
+    let s = (uv.x + 0.5 - base_uv.x);
+    let t = (uv.y + 0.5 - base_uv.y);
+    base_uv -= 0.5;
+    base_uv *= inv_shadow_map_size;
+
+    let uw0 = 3.0 - 2.0 * s;
+    let uw1 = 1.0 + 2.0 * s;
+
+    let u0 = (2.0 - s) / uw0 - 1.0;
+    let u1 = s / uw1 + 1.0;
+
+    let vw0 = 3.0 - 2.0 * t;
+    let vw1 = 1.0 + 2.0 * t;
+
+    let v0 = (2.0 - t) / vw0 - 1.0;
+    let v1 = t / vw1 + 1.0;
+
+    var sum = 0.0;
+
+    sum += uw0 * vw0 * sample_shadow_map_hardware(base_uv + (vec2(u0, v0) * inv_shadow_map_size), depth, array_index);
+    sum += uw1 * vw0 * sample_shadow_map_hardware(base_uv + (vec2(u1, v0) * inv_shadow_map_size), depth, array_index);
+    sum += uw0 * vw1 * sample_shadow_map_hardware(base_uv + (vec2(u0, v1) * inv_shadow_map_size), depth, array_index);
+    sum += uw1 * vw1 * sample_shadow_map_hardware(base_uv + (vec2(u1, v1) * inv_shadow_map_size), depth, array_index);
+
+    return sum * (1.0 / 16.0);
+}
+
 fn map(min1: f32, max1: f32, min2: f32, max2: f32, value: f32) -> f32 {
     return min2 + (value - min1) * (max2 - min2) / (max1 - min1);
 }
@@ -269,6 +305,43 @@ fn sample_shadow_map(
     // This should never actually get used, as anyone using bevy's lighting/shadows should always have a SHADOW_FILTER_METHOD defined.
     // Set to 0 to make it obvious that something is wrong.
     return 0.0;
+}
+
+/// Cascade-aware directional shadow map filter.
+///
+/// Under `SHADOW_FILTER_METHOD_GAUSSIAN`:
+/// - Cascades 0 and 1 use the full 9-fetch Castano 13-tap Gaussian filter for maximum close/mid-range fidelity.
+/// - Cascade 2 uses the 4-fetch Castano 3x3 tent filter (`sample_shadow_map_tent_four`).
+/// - Cascade 3+ uses a single hardware 2x2 PCF lookup (`sample_shadow_map_hardware`), where world-space
+///   texels are already wide enough that extra PCF taps add negligible visual softening.
+fn sample_shadow_map_cascade(
+    light_local: vec2<f32>,
+    depth: f32,
+    array_index: i32,
+    frag_coord_xy: vec2<f32>,
+    texel_size: f32,
+    cascade_index: u32,
+) -> f32 {
+    @if(SHADOW_FILTER_METHOD_GAUSSIAN) {
+        @if(NO_ARRAY_TEXTURES_SUPPORT) {
+            return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
+        } @else {
+            if (cascade_index <= 1u) {
+                return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
+            } else if (cascade_index == 2u) {
+                return sample_shadow_map_tent_four(light_local, depth, array_index);
+            } else {
+                return sample_shadow_map_hardware(light_local, depth, array_index);
+            }
+        }
+    } @elif(SHADOW_FILTER_METHOD_TEMPORAL) {
+        return sample_shadow_map_jimenez_fourteen(
+            light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true);
+    } @elif(SHADOW_FILTER_METHOD_HARDWARE_2X2) {
+        return sample_shadow_map_hardware(light_local, depth, array_index);
+    } @else {
+        return 0.0;
+    }
 }
 
 /// Samples the shadow map for a directional light when percentage-closer soft

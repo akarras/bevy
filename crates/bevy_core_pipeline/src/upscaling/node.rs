@@ -48,7 +48,9 @@ pub fn upscaling(
 
     // Drop the bind groups of views that no longer run the pass, so their main
     // textures can be freed.
-    cache.cached.retain(|entity, _| pass_views.contains(*entity));
+    cache
+        .cached
+        .retain(|entity, _| pass_views.contains(*entity));
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
@@ -136,7 +138,7 @@ pub fn upscaling(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "upscaling");
 
     {
-        let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        let mut render_pass = ctx.begin_render_pass(pass_descriptor);
 
         if let Some(camera) = camera
             && let Some(viewport) = &camera.viewport

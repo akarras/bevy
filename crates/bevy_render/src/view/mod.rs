@@ -946,6 +946,22 @@ impl ViewTarget {
         }
     }
 
+    /// Retrieve this target's main texture's color attachment with explicit MSAA resolve and
+    /// store behavior.
+    ///
+    /// See [`ColorAttachment::get_attachment_with_ops`] for details.
+    pub fn get_color_attachment_with_ops(
+        &self,
+        resolve: bool,
+        store: StoreOp,
+    ) -> RenderPassColorAttachment<'_> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.get_attachment_with_ops(resolve, store)
+        } else {
+            self.main_textures.b.get_attachment_with_ops(resolve, store)
+        }
+    }
+
     /// Retrieve this target's "unsampled" main texture's color attachment.
     pub fn get_unsampled_color_attachment(&self) -> RenderPassColorAttachment<'_> {
         if self.main_texture.load(Ordering::SeqCst) == 0 {

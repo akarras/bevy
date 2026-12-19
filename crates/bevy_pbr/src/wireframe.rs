@@ -14,7 +14,10 @@ use bevy_camera::{
     visibility::ViewVisibility, Camera, Camera3d, MainPassResolutionOverride, Viewport,
 };
 use bevy_color::{Color, ColorToComponents};
-use bevy_core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy_core_pipeline::{
+    core_3d::{Core3dMsaaColorUsage, Core3dMsaaPlanSystems},
+    schedule::{Core3d, Core3dSystems},
+};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     prelude::*,
@@ -189,6 +192,7 @@ impl Plugin for WireframePlugin {
                     queue_wireframes
                         .in_set(RenderSystems::QueueMeshes)
                         .after(prepare_assets::<RenderWireframeMaterial>),
+                    mark_wireframe_msaa_color_usage.in_set(Core3dMsaaPlanSystems),
                 ),
             );
     }
@@ -852,6 +856,26 @@ pub fn wireframe_3d(
 
     if let Err(err) = wireframe_phase.render(&mut render_pass, world, view_entity) {
         error!("Error encountered while rendering the wireframe phase {err:?}");
+    }
+}
+
+fn mark_wireframe_msaa_color_usage(
+    msaa_usage: Option<ResMut<Core3dMsaaColorUsage>>,
+    wireframe_phases: Res<ViewBinnedRenderPhases<Wireframe3d>>,
+    views: Query<&ExtractedView>,
+) {
+    let Some(mut msaa_usage) = msaa_usage else {
+        return;
+    };
+    for view in &views {
+        let key = view.retained_view_entity;
+        if wireframe_phases
+            .get(&key)
+            .is_some_and(|phase| !phase.is_empty())
+        {
+            msaa_usage.msaa_pass_after_opaque.insert(key);
+            msaa_usage.msaa_pass_after_transparent.insert(key);
+        }
     }
 }
 

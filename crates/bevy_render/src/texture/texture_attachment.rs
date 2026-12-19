@@ -37,21 +37,42 @@ impl ColorAttachment {
     /// Get this texture view as an attachment. The attachment will be cleared with a value of
     /// `clear_color` if this is the first time calling this function, otherwise it will be loaded.
     ///
-    /// The returned attachment will always have writing enabled (`store: StoreOp::Load`).
+    /// The returned attachment will always resolve MSAA (when enabled) and store (`StoreOp::Store`).
     pub fn get_attachment(&self) -> RenderPassColorAttachment<'_> {
+        self.get_attachment_with_ops(true, StoreOp::Store)
+    }
+
+    /// Get this texture view as an attachment with explicit MSAA resolve and store operations.
+    ///
+    /// When MSAA is enabled (`self.resolve_target` is `Some`), setting `resolve` to `false`
+    /// elides the intermediate MSAA resolve write, and setting `store` to [`StoreOp::Discard`]
+    /// allows tile-based GPUs (e.g. Apple Silicon Metal) to resolve MSAA on-chip without
+    /// flushing the multisampled color buffer out to RAM.
+    ///
+    /// When MSAA is disabled (`self.resolve_target` is `None`), `resolve` has no effect and
+    /// `store` is always [`StoreOp::Store`] so the unsampled main texture is preserved.
+    pub fn get_attachment_with_ops(
+        &self,
+        resolve: bool,
+        store: StoreOp,
+    ) -> RenderPassColorAttachment<'_> {
         if let Some(resolve_target) = self.resolve_target.as_ref() {
+            debug_assert!(
+                resolve || store == StoreOp::Store,
+                "ColorAttachment::get_attachment_with_ops cannot both skip resolve and discard MSAA"
+            );
             let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
 
             RenderPassColorAttachment {
                 view: &resolve_target.default_view,
                 depth_slice: None,
-                resolve_target: Some(&self.texture.default_view),
+                resolve_target: resolve.then_some(&self.texture.default_view),
                 ops: Operations {
                     load: match (self.clear_color, first_call) {
                         (Some(clear_color), true) => LoadOp::Clear(clear_color),
                         (None, _) | (Some(_), false) => LoadOp::Load,
                     },
-                    store: StoreOp::Store,
+                    store,
                 },
             }
         } else {
@@ -442,5 +463,71 @@ impl OutputColorAttachment {
     // are always consumed by a render pass that writes to the attachment
     pub fn needs_present(&self) -> bool {
         !self.is_first_call.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::create_dummy_device;
+    use wgpu::{Extent3d, TextureDescriptor, TextureDimension, TextureUsages};
+
+    fn make_cached_texture(
+        device: &crate::renderer::RenderDevice,
+        sample_count: u32,
+    ) -> CachedTexture {
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("test_color_tex"),
+            size: Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let default_view = texture.create_view(&TextureViewDescriptor::default());
+        CachedTexture {
+            texture,
+            default_view,
+        }
+    }
+
+    #[test]
+    fn msaa_color_attachment_with_ops_elides_resolve_and_discards_on_final_pass() {
+        let (device, _queue) = create_dummy_device();
+        let resolved = make_cached_texture(&device, 1);
+        let sampled = make_cached_texture(&device, 4);
+        let attachment =
+            ColorAttachment::new(resolved, Some(sampled), None, Some(WgpuColor::BLACK));
+
+        // Pass 1 (opaque): clear, store 4x MSAA, skip intermediate resolve.
+        let opaque = attachment.get_attachment_with_ops(false, StoreOp::Store);
+        assert!(matches!(opaque.ops.load, LoadOp::Clear(_)));
+        assert_eq!(opaque.ops.store, StoreOp::Store);
+        assert!(opaque.resolve_target.is_none());
+
+        // Pass 2 (transparent): load 4x MSAA, resolve once on-chip, discard 4x MSAA.
+        let transparent = attachment.get_attachment_with_ops(true, StoreOp::Discard);
+        assert!(matches!(transparent.ops.load, LoadOp::Load));
+        assert_eq!(transparent.ops.store, StoreOp::Discard);
+        assert!(transparent.resolve_target.is_some());
+    }
+
+    #[test]
+    fn unsampled_color_attachment_always_stores_without_resolve() {
+        let (device, _queue) = create_dummy_device();
+        let resolved = make_cached_texture(&device, 1);
+        let attachment = ColorAttachment::new(resolved, None, None, Some(WgpuColor::BLACK));
+
+        // Even if caller passes StoreOp::Discard, non-MSAA target must still store.
+        let pass = attachment.get_attachment_with_ops(true, StoreOp::Discard);
+        assert!(matches!(pass.ops.load, LoadOp::Clear(_)));
+        assert_eq!(pass.ops.store, StoreOp::Store);
+        assert!(pass.resolve_target.is_none());
     }
 }

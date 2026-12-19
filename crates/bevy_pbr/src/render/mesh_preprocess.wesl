@@ -159,6 +159,57 @@ fn view_frustum_intersects_obb(
     return true;
 }
 
+@if(FRUSTUM_CULLING)
+/// Returns true if an OBB in an orthographic directional shadow cascade projects to strictly
+/// less than one shadow-map texel in both X and Y, meaning it cannot stably cover a texel.
+fn is_subtexel_shadow_caster(
+    world_from_local: mat4x4<f32>,
+    aabb_half_extents: vec3<f32>,
+) -> bool {
+    // Restrict strictly to directional shadow cascades (orthographic projection with the near
+    // clip plane pushed to +infinity in `prepare_lights`, and valid shadow-map viewport).
+    if (view.clip_from_view[3][3] <= 0.5
+        || bitcast<u32>(view.frustum[4].w) != 0x7f800000u
+        || view.viewport.z <= 0.0
+        || view.viewport.w <= 0.0) {
+        return false;
+    }
+
+    // Exact projected OBB half-extents in NDC [-1, 1] along shadow-map X and Y.
+    // Because NDC spans 2.0 across `viewport.zw` texels, the full texel span equals
+    // `ndc_half * viewport.zw`.
+    let clip_x_axis = vec3<f32>(
+        view.clip_from_world[0].x,
+        view.clip_from_world[1].x,
+        view.clip_from_world[2].x,
+    );
+    let clip_y_axis = vec3<f32>(
+        view.clip_from_world[0].y,
+        view.clip_from_world[1].y,
+        view.clip_from_world[2].y,
+    );
+    let ndc_half_x = dot(
+        abs(vec3<f32>(
+            dot(clip_x_axis, world_from_local[0].xyz),
+            dot(clip_x_axis, world_from_local[1].xyz),
+            dot(clip_x_axis, world_from_local[2].xyz),
+        )),
+        aabb_half_extents,
+    );
+    let ndc_half_y = dot(
+        abs(vec3<f32>(
+            dot(clip_y_axis, world_from_local[0].xyz),
+            dot(clip_y_axis, world_from_local[1].xyz),
+            dot(clip_y_axis, world_from_local[2].xyz),
+        )),
+        aabb_half_extents,
+    );
+
+    let texel_width = ndc_half_x * view.viewport.z;
+    let texel_height = ndc_half_y * view.viewport.w;
+    return max(texel_width, texel_height) < 1.0;
+}
+
 @compute
 @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
@@ -205,6 +256,11 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         // Do an OBB-based frustum cull.
         let model_center = world_from_local * vec4(aabb_center, 1.0);
         if (!view_frustum_intersects_obb(world_from_local, model_center, aabb_half_extents)) {
+            return;
+        }
+
+        // Cull sub-texel shadow casters on directional shadow cascades.
+        if (is_subtexel_shadow_caster(world_from_local, aabb_half_extents)) {
             return;
         }
     }

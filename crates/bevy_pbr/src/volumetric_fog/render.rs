@@ -425,8 +425,7 @@ pub fn volumetric_fog(
             multiview_mask: None,
         };
 
-        let command_encoder = ctx.command_encoder();
-        let mut render_pass = command_encoder.begin_render_pass(&render_pass_descriptor);
+        let mut render_pass = ctx.begin_render_pass(render_pass_descriptor);
 
         if let Some(viewport) =
             Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)

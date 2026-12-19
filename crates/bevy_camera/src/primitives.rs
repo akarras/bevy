@@ -2,7 +2,7 @@ use core::borrow::Borrow;
 
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{component::Component, entity::EntityHashMap, reflect::ReflectComponent};
-use bevy_math::{Affine3A, Mat3A, Vec3, Vec3A};
+use bevy_math::{Affine3A, Mat3A, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, VertexAttributeValues};
 use bevy_reflect::prelude::*;
 use bevy_shape::{Aabb3d, BoundingVolume, HalfSpace, ViewFrustum};
@@ -247,22 +247,187 @@ impl Sphere {
 #[reflect(Component, Default, Debug, Clone)]
 pub struct Frustum(pub ViewFrustum);
 
+/// Structure-of-Arrays (SOA) SIMD representation of a [`Frustum`] optimized for culling many
+/// bounding volumes against the same view frustum.
+///
+/// The four side planes (left, right, top, bottom) are packed into four [`Vec4`] registers so
+/// all four plane distance and OBB extent tests evaluate in parallel using 4-wide SIMD (NEON on
+/// Apple Silicon / ARM64, SSE on x86_64).
+#[derive(Clone, Copy, Debug)]
+pub struct SimdFrustum {
+    /// X components of the 4 side-plane normals (left, right, top, bottom).
+    pub side_nx: Vec4,
+    /// Y components of the 4 side-plane normals (left, right, top, bottom).
+    pub side_ny: Vec4,
+    /// Z components of the 4 side-plane normals (left, right, top, bottom).
+    pub side_nz: Vec4,
+    /// D offsets of the 4 side planes (left, right, top, bottom).
+    pub side_d: Vec4,
+    /// Near plane (`ViewFrustum::NEAR_PLANE_IDX`).
+    pub near: HalfSpace,
+    /// Far plane (`ViewFrustum::FAR_PLANE_IDX`).
+    pub far: HalfSpace,
+}
+
+impl SimdFrustum {
+    /// Builds a SIMD-transposed frustum from a [`Frustum`].
+    #[inline]
+    pub fn from_frustum(frustum: &Frustum) -> Self {
+        let p0 = frustum.half_spaces[0].normal_d();
+        let p1 = frustum.half_spaces[1].normal_d();
+        let p2 = frustum.half_spaces[2].normal_d();
+        let p3 = frustum.half_spaces[3].normal_d();
+        Self {
+            side_nx: Vec4::new(p0.x, p1.x, p2.x, p3.x),
+            side_ny: Vec4::new(p0.y, p1.y, p2.y, p3.y),
+            side_nz: Vec4::new(p0.z, p1.z, p2.z, p3.z),
+            side_d: Vec4::new(p0.w, p1.w, p2.w, p3.w),
+            near: frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX],
+            far: frustum.half_spaces[ViewFrustum::FAR_PLANE_IDX],
+        }
+    }
+
+    /// Checks if a sphere intersects this frustum using 4-wide SIMD for the side planes.
+    #[inline]
+    pub fn intersects_sphere(&self, sphere: &Sphere, intersect_far: bool) -> bool {
+        let c = sphere.center;
+        let r = Vec4::splat(sphere.radius);
+        let dist4 = self.side_nx * c.x + self.side_ny * c.y + self.side_nz * c.z + self.side_d;
+        if (dist4 + r).cmple(Vec4::ZERO).any() {
+            return false;
+        }
+        if self.near.normal().dot(c) + self.near.d() + sphere.radius <= 0.0 {
+            return false;
+        }
+        if intersect_far && self.far.normal().dot(c) + self.far.d() + sphere.radius <= 0.0 {
+            return false;
+        }
+        true
+    }
+
+    /// Checks if an oriented bounding box (OBB) with a precomputed world-space center
+    /// `aabb_center_world` intersects this frustum.
+    ///
+    /// Performs a zero-`sqrt` center-inside early-accept for non-negative half-extents, then
+    /// tests all four side planes in parallel in 4-wide SIMD, and evaluates near/far OBB radii
+    /// only when the center lies outside the near or far plane.
+    #[inline]
+    pub fn intersects_obb_with_world_center(
+        &self,
+        aabb: &Aabb,
+        world_from_local: &Mat3A,
+        aabb_center_world: Vec3A,
+        intersect_near: bool,
+        intersect_far: bool,
+    ) -> bool {
+        let c = aabb_center_world;
+        let dist4 = self.side_nx * c.x + self.side_ny * c.y + self.side_nz * c.z + self.side_d;
+        let near_dist = if intersect_near {
+            self.near.normal().dot(c) + self.near.d()
+        } else {
+            1.0
+        };
+        let far_dist = if intersect_far {
+            self.far.normal().dot(c) + self.far.d()
+        } else {
+            1.0
+        };
+
+        // For any valid AABB (half_extents >= 0), relative_radius >= 0 on every plane, so a
+        // center strictly inside all tested planes guarantees intersection without computing any
+        // OBB axis projections.
+        let h = aabb.half_extents;
+        let non_negative_extents = h.cmpge(Vec3A::ZERO).all();
+        if non_negative_extents
+            && dist4.cmpgt(Vec4::ZERO).all()
+            && near_dist > 0.0
+            && far_dist > 0.0
+        {
+            return true;
+        }
+
+        // Exact 4-wide SIMD OBB relative radius against all 4 side planes simultaneously.
+        let x = world_from_local.x_axis;
+        let y = world_from_local.y_axis;
+        let z = world_from_local.z_axis;
+        let rx = (self.side_nx * x.x + self.side_ny * x.y + self.side_nz * x.z).abs() * h.x;
+        let ry = (self.side_nx * y.x + self.side_ny * y.y + self.side_nz * y.z).abs() * h.y;
+        let rz = (self.side_nx * z.x + self.side_ny * z.y + self.side_nz * z.z).abs() * h.z;
+        if (dist4 + rx + ry + rz).cmple(Vec4::ZERO).any() {
+            return false;
+        }
+
+        if intersect_near && (!non_negative_extents || near_dist <= 0.0) {
+            let p_normal = self.near.normal();
+            let relative_radius = aabb.relative_radius(&p_normal, world_from_local);
+            if near_dist + relative_radius <= 0.0 {
+                return false;
+            }
+        }
+
+        if intersect_far && (!non_negative_extents || far_dist <= 0.0) {
+            let p_normal = self.far.normal();
+            let relative_radius = aabb.relative_radius(&p_normal, world_from_local);
+            if far_dist + relative_radius <= 0.0 {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Checks if an oriented bounding box (OBB) intersects this frustum.
+    #[inline]
+    pub fn intersects_obb(
+        &self,
+        aabb: &Aabb,
+        world_from_local: &Affine3A,
+        intersect_near: bool,
+        intersect_far: bool,
+    ) -> bool {
+        let aabb_center_world = world_from_local.transform_point3a(aabb.center);
+        self.intersects_obb_with_world_center(
+            aabb,
+            &world_from_local.matrix3,
+            aabb_center_world,
+            intersect_near,
+            intersect_far,
+        )
+    }
+
+    /// Optimized version of [`Self::intersects_obb`] where `world_from_local` is
+    /// [`Affine3A::IDENTITY`] and both `intersect_near` and `intersect_far` are `true`.
+    #[inline]
+    pub fn intersects_obb_identity(&self, aabb: &Aabb) -> bool {
+        let c = aabb.center;
+        let dist4 = self.side_nx * c.x + self.side_ny * c.y + self.side_nz * c.z + self.side_d;
+        let near_dist = self.near.normal().dot(c) + self.near.d();
+        let far_dist = self.far.normal().dot(c) + self.far.d();
+
+        let h = aabb.half_extents.abs();
+        if dist4.cmpgt(Vec4::ZERO).all() && near_dist > 0.0 && far_dist > 0.0 {
+            return true;
+        }
+
+        let r4 = self.side_nx.abs() * h.x + self.side_ny.abs() * h.y + self.side_nz.abs() * h.z;
+        if (dist4 + r4).cmple(Vec4::ZERO).any() {
+            return false;
+        }
+        if near_dist <= 0.0 && near_dist + h.dot(self.near.normal().abs()) <= 0.0 {
+            return false;
+        }
+        if far_dist <= 0.0 && far_dist + h.dot(self.far.normal().abs()) <= 0.0 {
+            return false;
+        }
+        true
+    }
+}
+
 impl Frustum {
     /// Checks if a sphere intersects the frustum.
     #[inline]
     pub fn intersects_sphere(&self, sphere: &Sphere, intersect_far: bool) -> bool {
-        let sphere_center = sphere.center.extend(1.0);
-        let max = if intersect_far {
-            ViewFrustum::FAR_PLANE_IDX
-        } else {
-            ViewFrustum::NEAR_PLANE_IDX
-        };
-        for half_space in &self.half_spaces[..=max] {
-            if half_space.normal_d().dot(sphere_center) + sphere.radius <= 0.0 {
-                return false;
-            }
-        }
-        true
+        SimdFrustum::from_frustum(self).intersects_sphere(sphere, intersect_far)
     }
 
     /// Checks if an Oriented Bounding Box (obb) intersects the frustum.
@@ -274,36 +439,19 @@ impl Frustum {
         intersect_near: bool,
         intersect_far: bool,
     ) -> bool {
-        let aabb_center_world = world_from_local.transform_point3a(aabb.center).extend(1.0);
-
-        for (idx, half_space) in self.half_spaces.into_iter().enumerate() {
-            if (idx == ViewFrustum::NEAR_PLANE_IDX && !intersect_near)
-                || (idx == ViewFrustum::FAR_PLANE_IDX && !intersect_far)
-            {
-                continue;
-            }
-            let p_normal = half_space.normal();
-            let relative_radius = aabb.relative_radius(&p_normal, &world_from_local.matrix3);
-            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
-                return false;
-            }
-        }
-        true
+        SimdFrustum::from_frustum(self).intersects_obb(
+            aabb,
+            world_from_local,
+            intersect_near,
+            intersect_far,
+        )
     }
 
     /// Optimized version of [`Frustum::intersects_obb`]
     /// where the transform is [`Affine3A::IDENTITY`] and both `intersect_near` and `intersect_far` are `true`.
     #[inline]
     pub fn intersects_obb_identity(&self, aabb: &Aabb) -> bool {
-        let aabb_center_world = aabb.center.extend(1.0);
-        for half_space in self.half_spaces.iter() {
-            let p_normal = half_space.normal();
-            let relative_radius = aabb.half_extents.abs().dot(p_normal.abs());
-            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
-                return false;
-            }
-        }
-        true
+        SimdFrustum::from_frustum(self).intersects_obb_identity(aabb)
     }
 
     /// Check if the frustum contains the entire Axis-Aligned Bounding Box (AABB).
@@ -850,6 +998,165 @@ mod tests {
                 let standard = fr.intersects_obb(aabb, &Affine3A::IDENTITY, true, true);
                 let optimized = fr.intersects_obb_identity(aabb);
                 assert_eq!(standard, optimized);
+            }
+        }
+    }
+
+    fn reference_intersects_obb(
+        frustum: &Frustum,
+        aabb: &Aabb,
+        world_from_local: &Affine3A,
+        intersect_near: bool,
+        intersect_far: bool,
+    ) -> bool {
+        let aabb_center_world = world_from_local.transform_point3a(aabb.center).extend(1.0);
+        for (idx, half_space) in frustum.half_spaces.into_iter().enumerate() {
+            if (idx == ViewFrustum::NEAR_PLANE_IDX && !intersect_near)
+                || (idx == ViewFrustum::FAR_PLANE_IDX && !intersect_far)
+            {
+                continue;
+            }
+            let p_normal = half_space.normal();
+            let relative_radius = aabb.relative_radius(&p_normal, &world_from_local.matrix3);
+            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reference_intersects_sphere(
+        frustum: &Frustum,
+        sphere: &Sphere,
+        intersect_far: bool,
+    ) -> bool {
+        let sphere_center = sphere.center.extend(1.0);
+        let max = if intersect_far {
+            ViewFrustum::FAR_PLANE_IDX
+        } else {
+            ViewFrustum::NEAR_PLANE_IDX
+        };
+        for half_space in &frustum.half_spaces[..=max] {
+            if half_space.normal_d().dot(sphere_center) + sphere.radius <= 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn simd_frustum_matches_reference_across_transforms_and_flags() {
+        let mut frusta = vec![
+            frustum(),
+            long_frustum(),
+            big_frustum(),
+            contains_aabb_test_frustum(),
+            contains_aabb_test_frustum_with_rotation(),
+        ];
+        // Also include a directional-shadow-style frustum with +INFINITY near plane.
+        let mut dir_shadow_frustum = contains_aabb_test_frustum();
+        dir_shadow_frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX] = HalfSpace::new(
+            dir_shadow_frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX]
+                .normal()
+                .extend(f32::INFINITY),
+        );
+        frusta.push(dir_shadow_frustum);
+
+        let transforms = [
+            Affine3A::IDENTITY,
+            Affine3A::from_translation(Vec3::new(0.0, 0.0, -10.0)),
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(2.5, 0.4, 3.0),
+                Quat::from_euler(bevy_math::EulerRot::YXZ, 0.7, -0.4, 1.1),
+                Vec3::new(1.5, -2.0, -25.0),
+            ),
+            // Negative scale (mirrored) + rotation
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(-1.5, 2.0, -0.75),
+                Quat::from_rotation_y(0.9),
+                Vec3::new(-6.0, 3.5, -40.0),
+            ),
+            // Sheared matrix (rotation * non-uniform scale * rotation)
+            Affine3A::from_rotation_translation(
+                Quat::from_rotation_z(0.6),
+                Vec3::new(2.0, 2.0, -50.0),
+            ) * Affine3A::from_scale(Vec3::new(3.0, 0.5, 1.5))
+                * Affine3A::from_rotation_x(0.8),
+        ];
+
+        let aabbs = [
+            Aabb {
+                center: Vec3A::ZERO,
+                half_extents: Vec3A::splat(0.5),
+            },
+            Aabb {
+                center: Vec3A::new(1.25, -0.75, 2.0),
+                half_extents: Vec3A::new(0.1, 4.0, 0.2),
+            },
+            Aabb {
+                center: Vec3A::new(0.0, 0.0, -50.0),
+                half_extents: Vec3A::new(50.0, 50.0, 50.0),
+            },
+            Aabb {
+                center: Vec3A::new(300.0, -200.0, 150.0),
+                half_extents: Vec3A::splat(1.0),
+            },
+            Aabb {
+                center: Vec3A::ZERO,
+                half_extents: Vec3A::ZERO,
+            },
+        ];
+
+        for fr in &frusta {
+            let simd = SimdFrustum::from_frustum(fr);
+            for tf in &transforms {
+                for aabb in &aabbs {
+                    for intersect_near in [false, true] {
+                        for intersect_far in [false, true] {
+                            let expected = reference_intersects_obb(
+                                fr,
+                                aabb,
+                                tf,
+                                intersect_near,
+                                intersect_far,
+                            );
+                            let actual =
+                                simd.intersects_obb(aabb, tf, intersect_near, intersect_far);
+                            assert_eq!(
+                                actual, expected,
+                                "OBB mismatch (near={intersect_near}, far={intersect_far})"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let spheres = [
+                Sphere {
+                    center: Vec3A::ZERO,
+                    radius: 0.5,
+                },
+                Sphere {
+                    center: Vec3A::new(2.0, 2.0, -50.0),
+                    radius: 1.5,
+                },
+                Sphere {
+                    center: Vec3A::new(50.0, 50.0, 50.0),
+                    radius: 0.25,
+                },
+                Sphere {
+                    center: Vec3A::new(0.0, 0.0, -101.0),
+                    radius: 0.5,
+                },
+            ];
+            for sphere in &spheres {
+                for intersect_far in [false, true] {
+                    assert_eq!(
+                        simd.intersects_sphere(sphere, intersect_far),
+                        reference_intersects_sphere(fr, sphere, intersect_far),
+                        "sphere mismatch (far={intersect_far})"
+                    );
+                }
             }
         }
     }

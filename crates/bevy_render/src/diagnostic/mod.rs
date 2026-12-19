@@ -28,7 +28,8 @@ use crate::{
 use self::internal::{sync_diagnostics, Pass, RenderDiagnosticsMutex, WriteTimestamp};
 pub use self::{
     erased_render_asset_diagnostic_plugin::ErasedRenderAssetDiagnosticPlugin,
-    internal::DiagnosticsRecorder, mesh_allocator_diagnostic_plugin::MeshAllocatorDiagnosticPlugin,
+    internal::{DiagnosticsRecorder, PassTimestampWrites},
+    mesh_allocator_diagnostic_plugin::MeshAllocatorDiagnosticPlugin,
     render_asset_diagnostic_plugin::RenderAssetDiagnosticPlugin,
 };
 
@@ -58,8 +59,9 @@ use crate::renderer::RenderDevice;
 ///     ```
 ///
 /// # Supported platforms
-/// Timestamp queries and pipeline statistics are currently supported only on Vulkan and DX12.
-/// On other platforms (Metal, WebGPU, WebGL2) only CPU time will be recorded.
+/// Timestamp queries are supported on Vulkan, DX12, Metal, and WebGPU (via pass-boundary
+/// `timestamp_writes` when `TIMESTAMP_QUERY_INSIDE_PASSES` is unavailable). Pipeline statistics
+/// are supported on Vulkan and DX12. On WebGL2 only CPU time will be recorded.
 #[derive(Default)]
 pub struct RenderDiagnosticsPlugin;
 

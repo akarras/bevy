@@ -32,7 +32,7 @@ pub const DEPTH_PREPASS_TEXTURE_SUPPORTED: bool = true;
 
 use core::ops::Range;
 
-use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp};
+use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp, ClearColorConfig, MsaaWriteback};
 use bevy_diagnostic::FrameCount;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -85,13 +85,13 @@ use crate::{
         AlphaMask3dDeferred, Opaque3dDeferred, DEFERRED_LIGHTING_PASS_ID_FORMAT,
         DEFERRED_PREPASS_FORMAT,
     },
-    oit::OrderIndependentTransparencySettings,
+    oit::{resolve::OitResolvePipelineId, OrderIndependentTransparencySettings},
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassCopySystems, DepthPrepassDoubleBuffer, DepthPrepassNoCopy,
-        MotionVectorPrepass, NormalPrepass, Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey,
-        OpaqueNoLightmap3dBinKey, PendingSampledDepthPrepass, SampledDepthPrepass,
-        ViewPrepassTextures, MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        DepthPrepassCopySystems, DepthPrepassDoubleBuffer, DepthPrepassNoCopy, MotionVectorPrepass,
+        NormalPrepass, Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
+        PendingSampledDepthPrepass, SampledDepthPrepass, ViewPrepassTextures,
+        MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
     schedule::Core3d,
     skybox::SkyboxPlugin,
@@ -130,13 +130,20 @@ impl Plugin for Core3dPlugin {
             .init_resource::<ViewBinnedRenderPhases<AlphaMask3dDeferred>>()
             .init_resource::<ViewSortedRenderPhases<Transparent3d>>()
             .init_resource::<PendingSampledDepthPrepass>()
+            .init_resource::<Core3dMsaaColorUsage>()
             .add_systems(ExtractSchedule, extract_core_3d_camera_phases)
             .add_systems(ExtractSchedule, extract_camera_prepass_phase)
             .configure_sets(
                 Render,
-                DepthPrepassCopySystems
-                    .after(init_sampled_depth_prepass)
-                    .before(apply_sampled_depth_prepass),
+                (
+                    DepthPrepassCopySystems
+                        .after(init_sampled_depth_prepass)
+                        .before(apply_sampled_depth_prepass),
+                    Core3dMsaaPlanSystems
+                        .after(init_core_3d_msaa_color_usage)
+                        .after(RenderSystems::PhaseSort)
+                        .before(RenderSystems::PrepareBindGroups),
+                ),
             )
             .add_systems(
                 Render,
@@ -148,6 +155,9 @@ impl Plugin for Core3dPlugin {
                         .after(DepthPrepassCopySystems)
                         .before(RenderSystems::PrepareAssets),
                     sort_phase_system::<Transparent3d>.in_set(RenderSystems::PhaseSort),
+                    init_core_3d_msaa_color_usage
+                        .in_set(RenderSystems::PhaseSort)
+                        .before(Core3dMsaaPlanSystems),
                     configure_occlusion_culling_view_targets
                         .after(prepare_view_targets)
                         .in_set(RenderSystems::PrepareViews)
@@ -787,6 +797,91 @@ pub fn check_msaa(mut deferred_views: Query<&mut Msaa, (With<Camera>, With<Defer
     }
 }
 
+/// System set in [`Render`] where plugins register per-view MSAA color-attachment consumers
+/// running after [`main_opaque_pass_3d`] or [`main_transparent_pass_3d`] into
+/// [`Core3dMsaaColorUsage`].
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Core3dMsaaPlanSystems;
+
+/// Per-view MSAA color-attachment consumption flags computed each frame before `Core3d` runs.
+///
+/// Built-in passes (`bevy_pbr` transmission, atmosphere sky, wireframe) and any custom passes
+/// that render into `ViewTarget::get_color_attachment()` after [`main_opaque_pass_3d`] or
+/// [`main_transparent_pass_3d`] register their needs here during [`Core3dMsaaPlanSystems`].
+/// This enables [`main_opaque_pass_3d`] and [`main_transparent_pass_3d`] to skip redundant
+/// intermediate MSAA resolves and use [`StoreOp::Discard`] on the final MSAA pass so tile-based
+/// GPUs resolve on-chip without flushing the 4x MSAA color buffer to RAM.
+#[derive(Resource, Default, Debug)]
+pub struct Core3dMsaaColorUsage {
+    /// Views that require [`main_opaque_pass_3d`] to resolve MSAA to `main_texture` immediately
+    /// (for example, when `main_transmissive_pass_3d` copies `main_texture` before transparents).
+    pub needs_opaque_resolve: HashSet<RetainedViewEntity>,
+    /// Views with an additional MSAA color pass after [`main_opaque_pass_3d`] (other than
+    /// [`main_transparent_pass_3d`], which `core_3d` checks directly).
+    pub msaa_pass_after_opaque: HashSet<RetainedViewEntity>,
+    /// Views with an additional MSAA color pass after [`main_transparent_pass_3d`].
+    pub msaa_pass_after_transparent: HashSet<RetainedViewEntity>,
+}
+
+/// Initializes [`Core3dMsaaColorUsage`] for the current frame from core 3D view state (OIT and
+/// multi-camera shared MSAA render targets).
+pub fn init_core_3d_msaa_color_usage(
+    mut msaa_usage: ResMut<Core3dMsaaColorUsage>,
+    views: Query<(
+        &ExtractedCamera,
+        &ExtractedView,
+        &Msaa,
+        Has<OrderIndependentTransparencySettings>,
+        Has<OitResolvePipelineId>,
+    )>,
+) {
+    msaa_usage.needs_opaque_resolve.clear();
+    msaa_usage.msaa_pass_after_opaque.clear();
+    msaa_usage.msaa_pass_after_transparent.clear();
+
+    let mut shared_msaa_targets: HashMap<_, (Vec<RetainedViewEntity>, bool)> = HashMap::default();
+    for (camera, view, msaa, has_oit, has_oit_pipeline) in &views {
+        let key = view.retained_view_entity;
+        if has_oit || has_oit_pipeline {
+            msaa_usage.needs_opaque_resolve.insert(key);
+            msaa_usage.msaa_pass_after_opaque.insert(key);
+            msaa_usage.msaa_pass_after_transparent.insert(key);
+        }
+
+        if msaa.samples() > 1 {
+            // A single camera with ClearColorConfig::None and MsaaWriteback::Off relies on
+            // the previous frame's multisampled color buffer persisting.
+            if matches!(camera.clear_color, ClearColorConfig::None)
+                && matches!(camera.msaa_writeback, MsaaWriteback::Off)
+            {
+                msaa_usage.needs_opaque_resolve.insert(key);
+                msaa_usage.msaa_pass_after_opaque.insert(key);
+                msaa_usage.msaa_pass_after_transparent.insert(key);
+            }
+
+            let group_key = (camera.target.clone(), view.target_format, *msaa);
+            let entry = shared_msaa_targets.entry(group_key).or_default();
+            entry.0.push(key);
+            if matches!(camera.clear_color, ClearColorConfig::None) {
+                entry.1 = true;
+            }
+        }
+    }
+
+    // If multiple MSAA cameras share a render target and any camera uses LoadOp::Load,
+    // conservatively keep both resolve and store enabled so inter-camera blending works even
+    // when MsaaWritebackPlugin is absent.
+    for (group_views, has_load_camera) in shared_msaa_targets.into_values() {
+        if group_views.len() > 1 && has_load_camera {
+            for key in group_views {
+                msaa_usage.needs_opaque_resolve.insert(key);
+                msaa_usage.msaa_pass_after_opaque.insert(key);
+                msaa_usage.msaa_pass_after_transparent.insert(key);
+            }
+        }
+    }
+}
+
 /// Determines the base set of 3D views that need a sampled prepass depth copy before
 /// consumer plugins register additional requirements in [`DepthPrepassCopySystems`].
 pub fn init_sampled_depth_prepass(
@@ -1245,9 +1340,13 @@ mod tests {
         assert!(world
             .entity(with_double_buffer)
             .contains::<SampledDepthPrepass>());
-        assert!(world.entity(with_deferred).contains::<SampledDepthPrepass>());
+        assert!(world
+            .entity(with_deferred)
+            .contains::<SampledDepthPrepass>());
         assert!(world.entity(with_oit).contains::<SampledDepthPrepass>());
-        assert!(world.entity(with_external).contains::<SampledDepthPrepass>());
+        assert!(world
+            .entity(with_external)
+            .contains::<SampledDepthPrepass>());
         assert!(!world.entity(no_prepass).contains::<SampledDepthPrepass>());
 
         // Dynamic removal of the consumer must drop `SampledDepthPrepass` on the next frame.
@@ -1255,11 +1354,89 @@ mod tests {
             .entity_mut(with_external)
             .remove::<TestDepthConsumer>();
         schedule.run(&mut world);
-        assert!(!world.entity(with_external).contains::<SampledDepthPrepass>());
+        assert!(!world
+            .entity(with_external)
+            .contains::<SampledDepthPrepass>());
 
         // Re-adding the consumer restores `SampledDepthPrepass`.
         world.entity_mut(with_external).insert(TestDepthConsumer);
         schedule.run(&mut world);
-        assert!(world.entity(with_external).contains::<SampledDepthPrepass>());
+        assert!(world
+            .entity(with_external)
+            .contains::<SampledDepthPrepass>());
+    }
+
+    #[test]
+    fn msaa_color_ops_elide_redundant_resolve_and_discard_on_last_pass() {
+        use bevy_render::render_resource::StoreOp;
+
+        let view_key =
+            RetainedViewEntity::new(MainEntity::from(Entity::from_raw_u32(1).unwrap()), None, 0);
+        let usage = Core3dMsaaColorUsage::default();
+
+        // Case 1: Pure opaque scene (no transparents, no other post-opaque MSAA passes).
+        // Opaque pass resolves on-chip and discards 4x MSAA.
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, false, false, Some(&usage)),
+            (true, StoreOp::Discard)
+        );
+
+        // Case 2: Opaque + transparent, no transmission/wireframe/OIT.
+        // Opaque skips redundant intermediate resolve and stores 4x MSAA; transparent resolves
+        // once on-chip and discards 4x MSAA.
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, true, false, Some(&usage)),
+            (false, StoreOp::Store)
+        );
+        assert_eq!(
+            main_transparent_msaa_color_ops(view_key, false, Some(&usage)),
+            (true, StoreOp::Discard)
+        );
+
+        // Case 3: Opaque + transmissive (needs opaque resolve) + transparent.
+        let mut with_transmission = Core3dMsaaColorUsage::default();
+        with_transmission.needs_opaque_resolve.insert(view_key);
+        with_transmission.msaa_pass_after_opaque.insert(view_key);
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, true, false, Some(&with_transmission)),
+            (true, StoreOp::Store)
+        );
+        assert_eq!(
+            main_transparent_msaa_color_ops(view_key, false, Some(&with_transmission)),
+            (true, StoreOp::Discard)
+        );
+
+        // Case 4: Wireframe3d active after transparent pass -> keep MSAA stored until wireframe.
+        let mut with_wireframe = Core3dMsaaColorUsage::default();
+        with_wireframe.msaa_pass_after_opaque.insert(view_key);
+        with_wireframe.msaa_pass_after_transparent.insert(view_key);
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, true, false, Some(&with_wireframe)),
+            (false, StoreOp::Store)
+        );
+        assert_eq!(
+            main_transparent_msaa_color_ops(view_key, false, Some(&with_wireframe)),
+            (true, StoreOp::Store)
+        );
+
+        // Case 5: OIT active -> conservative resolve & store.
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, true, true, Some(&usage)),
+            (true, StoreOp::Store)
+        );
+        assert_eq!(
+            main_transparent_msaa_color_ops(view_key, true, Some(&usage)),
+            (true, StoreOp::Store)
+        );
+
+        // Case 6: Missing Core3dMsaaColorUsage resource -> conservative fallback (resolve + store).
+        assert_eq!(
+            main_opaque_msaa_color_ops(view_key, false, false, None),
+            (true, StoreOp::Store)
+        );
+        assert_eq!(
+            main_transparent_msaa_color_ops(view_key, false, None),
+            (true, StoreOp::Store)
+        );
     }
 }

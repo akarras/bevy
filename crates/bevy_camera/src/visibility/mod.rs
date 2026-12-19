@@ -53,7 +53,7 @@ use smallvec::SmallVec;
 
 use crate::{
     camera::Camera,
-    primitives::{Aabb, Frustum, MeshAabb, Sphere},
+    primitives::{Aabb, Frustum, MeshAabb, SimdFrustum, Sphere},
     Projection,
 };
 use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh2d, Mesh3d};
@@ -750,8 +750,18 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
 ///
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
+/// Thread-local scratch queues for [`check_visibility_cpu_culling`].
+///
+/// Gives `Mesh3d` (the overwhelmingly common visibility class in 3D scenes) a direct `Vec` slot
+/// to avoid per-entity `TypeId` hash-map lookups on the hot path.
+#[derive(Default)]
+pub struct ThreadVisibilityQueue {
+    mesh3d: Vec<Entity>,
+    other: TypeIdHashMap<Vec<Entity>>,
+}
+
 pub fn check_visibility_cpu_culling(
-    mut thread_queues: Local<Parallel<TypeIdHashMap<Vec<Entity>>>>,
+    mut thread_queues: Local<Parallel<ThreadVisibilityQueue>>,
     mut view_query: Query<(
         Entity,
         &mut VisibleEntities,
@@ -778,6 +788,7 @@ pub fn check_visibility_cpu_culling(
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
+    let mesh3d_type_id = TypeId::of::<Mesh3d>();
 
     for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
         &mut view_query
@@ -787,6 +798,8 @@ pub fn check_visibility_cpu_culling(
         }
 
         let view_mask = maybe_view_mask.unwrap_or_default();
+        // Pre-transpose the view frustum once per view into 4-wide SOA SIMD registers.
+        let simd_frustum = SimdFrustum::from_frustum(frustum);
 
         visible_aabb_query.par_iter_mut().for_each_init(
             || thread_queues.borrow_local_mut(),
@@ -824,24 +837,16 @@ pub fn check_visibility_cpu_culling(
                     return;
                 }
 
-                // If we have an aabb or a bounding sphere, do frustum culling
+                // If we have an aabb or a bounding sphere, do SIMD frustum culling
                 if !no_frustum_culling && !no_cpu_culling_camera {
                     if let Some(model_aabb) = maybe_model_aabb {
                         let world_from_local = transform.affine();
-                        let model_sphere = Sphere {
-                            center: world_from_local.transform_point3a(model_aabb.center),
-                            radius: transform.radius_vec3a(model_aabb.half_extents),
-                        };
-                        // Do quick sphere-based frustum culling
-                        if !frustum.intersects_sphere(&model_sphere, false) {
-                            return;
-                        }
-                        // Do aabb-based frustum culling
-                        if !frustum.intersects_obb(model_aabb, &world_from_local, true, false) {
+                        if !simd_frustum.intersects_obb(model_aabb, &world_from_local, true, false)
+                        {
                             return;
                         }
                     } else if let Some(model_sphere) = maybe_model_sphere
-                        && !frustum.intersects_sphere(model_sphere, false)
+                        && !simd_frustum.intersects_sphere(model_sphere, false)
                     {
                         // Do sphere-based frustum culling in this case
                         return;
@@ -856,8 +861,16 @@ pub fn check_visibility_cpu_culling(
                 // still need to render gizmos.
                 if let Some(visibility_class) = visibility_class {
                     // Add the entity to the queue for all visibility classes the entity is in.
-                    for visibility_class_id in visibility_class.iter() {
-                        queue.entry(*visibility_class_id).or_default().push(entity);
+                    for &visibility_class_id in visibility_class.iter() {
+                        if visibility_class_id == mesh3d_type_id {
+                            queue.mesh3d.push(entity);
+                        } else {
+                            queue
+                                .other
+                                .entry(visibility_class_id)
+                                .or_default()
+                                .push(entity);
+                        }
                     }
                 }
             },
@@ -867,7 +880,12 @@ pub fn check_visibility_cpu_culling(
 
         // Drain all the thread queues into the `visible_entities` list.
         for class_queues in thread_queues.iter_mut() {
-            for (class, entities) in class_queues {
+            if !class_queues.mesh3d.is_empty() {
+                visible_entities
+                    .get_mut(mesh3d_type_id)
+                    .append(&mut class_queues.mesh3d);
+            }
+            for (class, entities) in &mut class_queues.other {
                 visible_entities.get_mut(*class).append(entities);
             }
         }

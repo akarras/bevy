@@ -1,6 +1,8 @@
-use crate::diagnostic::internal::DiagnosticsRecorder;
+use crate::diagnostic::internal::{DiagnosticsRecorder, PassTimestampWrites};
 use crate::render_phase::TrackedRenderPass;
-use crate::render_resource::{CommandEncoder, RenderPassDescriptor};
+use crate::render_resource::{
+    CommandEncoder, ComputePass, ComputePassDescriptor, RenderPassDescriptor,
+};
 use crate::renderer::{wgpu_wrapper, RenderDevice};
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
@@ -262,11 +264,36 @@ impl<'w, 's> RenderContext<'w, 's> {
     }
 
     /// Begins a tracked render pass with the given descriptor.
+    ///
+    /// When [`DiagnosticsRecorder`] is active on a device that uses pass-boundary GPU timestamps
+    /// (such as Apple Silicon Metal or WebGPU), and `descriptor.timestamp_writes` is `None` while
+    /// `descriptor.label` is `Some`, pass-boundary timestamp writes are attached automatically.
     pub fn begin_tracked_render_pass<'a>(
         &'a mut self,
         descriptor: RenderPassDescriptor<'_>,
     ) -> TrackedRenderPass<'a> {
         self.ensure_device();
+
+        let auto_timestamps = if descriptor.timestamp_writes.is_none()
+            && let Some(label) = descriptor.label
+            && let Some(recorder) = &self.diagnostics_recorder
+        {
+            recorder.auto_pass_timestamp_writes(Cow::Owned(label.to_owned()))
+        } else {
+            None
+        };
+
+        let pass_descriptor = RenderPassDescriptor {
+            label: descriptor.label,
+            color_attachments: descriptor.color_attachments,
+            depth_stencil_attachment: descriptor.depth_stencil_attachment,
+            timestamp_writes: auto_timestamps
+                .as_ref()
+                .map(PassTimestampWrites::render_pass)
+                .or(descriptor.timestamp_writes),
+            occlusion_query_set: descriptor.occlusion_query_set,
+            multiview_mask: descriptor.multiview_mask,
+        };
 
         let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
             self.render_device
@@ -275,8 +302,82 @@ impl<'w, 's> RenderContext<'w, 's> {
                 })
         });
 
-        let render_pass = command_encoder.begin_render_pass(&descriptor);
+        let render_pass = command_encoder.begin_render_pass(&pass_descriptor);
         TrackedRenderPass::new(&self.render_device, render_pass)
+    }
+
+    /// Begins a raw [`wgpu::RenderPass`] on the current command encoder, automatically attaching
+    /// pass-boundary GPU diagnostic timestamps when supported and not already provided.
+    pub fn begin_render_pass<'a>(
+        &'a mut self,
+        descriptor: RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'a> {
+        self.ensure_device();
+
+        let auto_timestamps = if descriptor.timestamp_writes.is_none()
+            && let Some(label) = descriptor.label
+            && let Some(recorder) = &self.diagnostics_recorder
+        {
+            recorder.auto_pass_timestamp_writes(Cow::Owned(label.to_owned()))
+        } else {
+            None
+        };
+
+        let pass_descriptor = RenderPassDescriptor {
+            label: descriptor.label,
+            color_attachments: descriptor.color_attachments,
+            depth_stencil_attachment: descriptor.depth_stencil_attachment,
+            timestamp_writes: auto_timestamps
+                .as_ref()
+                .map(PassTimestampWrites::render_pass)
+                .or(descriptor.timestamp_writes),
+            occlusion_query_set: descriptor.occlusion_query_set,
+            multiview_mask: descriptor.multiview_mask,
+        };
+
+        let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
+            self.render_device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(self.system_name.as_str()),
+                })
+        });
+
+        command_encoder.begin_render_pass(&pass_descriptor)
+    }
+
+    /// Begins a [`ComputePass`] on the current command encoder, automatically attaching
+    /// pass-boundary GPU diagnostic timestamps when supported and not already provided.
+    pub fn begin_compute_pass<'a>(
+        &'a mut self,
+        descriptor: ComputePassDescriptor<'_>,
+    ) -> ComputePass<'a> {
+        self.ensure_device();
+
+        let auto_timestamps = if descriptor.timestamp_writes.is_none()
+            && let Some(label) = descriptor.label
+            && let Some(recorder) = &self.diagnostics_recorder
+        {
+            recorder.auto_pass_timestamp_writes(Cow::Owned(label.to_owned()))
+        } else {
+            None
+        };
+
+        let pass_descriptor = ComputePassDescriptor {
+            label: descriptor.label,
+            timestamp_writes: auto_timestamps
+                .as_ref()
+                .map(PassTimestampWrites::compute_pass)
+                .or(descriptor.timestamp_writes),
+        };
+
+        let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
+            self.render_device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(self.system_name.as_str()),
+                })
+        });
+
+        command_encoder.begin_compute_pass(&pass_descriptor)
     }
 
     /// Adds a finished command buffer to be submitted later.

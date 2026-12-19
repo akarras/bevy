@@ -3,7 +3,7 @@ import package::render::{
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
-        sample_shadow_map, sample_shadow_map_pcss,
+        sample_shadow_map, sample_shadow_map_cascade, sample_shadow_map_pcss,
     }
 };
 
@@ -210,12 +210,13 @@ fn sample_directional_cascade(
         );
     }
 
-    return sample_shadow_map(
+    return sample_shadow_map_cascade(
         light_local.xy,
         light_local.z,
         array_index,
         frag_coord_xy,
         texel_size,
+        cascade_index,
     );
 }
 

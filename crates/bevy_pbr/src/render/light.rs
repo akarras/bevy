@@ -641,10 +641,8 @@ pub fn extract_lights(
                 .entry(TypeId::of::<Mesh3d>())
                 .or_default()
                 .entities;
-            visibility_extraction_system_param.extract_mesh3d_visible_entities(
-                &visible_entities.entities,
-                entities_cpu_culling,
-            );
+            visibility_extraction_system_param
+                .extract_mesh3d_visible_entities(&visible_entities.entities, entities_cpu_culling);
 
             // Clear out visible entity lists corresponding to subviews that no
             // longer exist.
@@ -2958,6 +2956,26 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     mut ctx: RenderContext,
 ) {
     let view_lights = view.into_inner();
+    if view_lights.lights.is_empty() {
+        return;
+    }
+
+    // Skip opening a command encoder or diagnostic span on the late pass when no directional
+    // shadow view has both occlusion culling enabled and items to render.
+    if IS_LATE
+        && !view_lights.lights.iter().any(|&view_light_entity| {
+            view_light_query.get(view_light_entity).is_ok_and(
+                |(_, extracted_light_view, occlusion_culling, _, _, _)| {
+                    occlusion_culling
+                        && shadow_render_phases
+                            .get(&extracted_light_view.retained_view_entity)
+                            .is_some_and(|phase| !phase.is_empty())
+                },
+            )
+        })
+    {
+        return;
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -2976,10 +2994,26 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         };
 
+        if IS_LATE && !occlusion_culling {
+            continue;
+        }
+
+        let Some(shadow_phase) =
+            shadow_render_phases.get(&extracted_light_view.retained_view_entity)
+        else {
+            continue;
+        };
+
+        if IS_LATE && shadow_phase.is_empty() {
+            continue;
+        }
+
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
-        // views, and this shadow view isn't a root view.
-        if has_preprocess_bind_groups
+        // views, and this shadow view isn't a root view. Skip indirect parameter
+        // building when this shadow view has no casters.
+        if !shadow_phase.is_empty()
+            && has_preprocess_bind_groups
             && !has_skip_gpu_preprocess
             && !has_no_indirect_drawing
             && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
@@ -3005,7 +3039,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             );
         }
 
-        // Draw the shadow map.
+        // Draw the shadow map (or clear it once on the early pass if empty).
         view_shadow_pass::<IS_LATE>(
             view_light_entity,
             view_light,
@@ -3039,6 +3073,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         return;
     };
 
+    // On the late pass the depth attachment was already cleared in the early pass, so an empty
+    // shadow phase needs no render pass at all (avoiding a full shadow-map load/store).
+    if IS_LATE && shadow_phase.is_empty() {
+        return;
+    }
+
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
@@ -3053,7 +3093,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+    if !shadow_phase.is_empty()
+        && let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity)
+    {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
 }
@@ -3155,5 +3197,247 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_asset::AssetId;
+    use bevy_shader::{Shader, ShaderCache, ShaderCacheSource, ShaderDefVal};
+
+    fn test_shader_cache() -> ShaderCache<String, ()> {
+        ShaderCache::new((), |_, source, _| match source {
+            ShaderCacheSource::Wgsl(code) => Ok(code),
+            _ => panic!("expected WGSL output from WESL compilation"),
+        })
+    }
+
+    fn insert_wesl(
+        cache: &mut ShaderCache<String, ()>,
+        id: u128,
+        path: &str,
+        src: &str,
+    ) -> AssetId<Shader> {
+        let asset_id = AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(id),
+        };
+        cache.set_shader(asset_id, Shader::from_wesl(src.to_owned(), path.to_owned()));
+        asset_id
+    }
+
+    #[test]
+    fn shadow_sampling_and_shadows_wesl_compile_all_filter_permutations() {
+        let mut cache = test_shader_cache();
+
+        insert_wesl(
+            &mut cache,
+            1,
+            "embedded://bevy_render/maths.wesl",
+            include_str!("../../../bevy_render/src/maths.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            2,
+            "embedded://bevy_render/color_operations.wesl",
+            include_str!("../../../bevy_render/src/color_operations.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            3,
+            "embedded://bevy_pbr/render/utils.wesl",
+            include_str!("utils.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            4,
+            "embedded://bevy_pbr/render/mesh_view_types.wesl",
+            include_str!("mesh_view_types.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            5,
+            "embedded://bevy_pbr/render/mesh_view_bindings.wesl",
+            r#"
+import package::render::mesh_view_types::{Lights, ClusteredLights};
+struct Globals { frame_count: u32 };
+@group(0) @binding(0) var<uniform> lights: Lights;
+@group(0) @binding(1) var<storage> clustered_lights: ClusteredLights;
+@group(0) @binding(2) var<uniform> globals: Globals;
+@if(NO_ARRAY_TEXTURES_SUPPORT)
+@group(0) @binding(3) var directional_shadow_textures: texture_depth_2d;
+@else
+@group(0) @binding(3) var directional_shadow_textures: texture_depth_2d_array;
+@if(NO_CUBE_ARRAY_TEXTURES_SUPPORT)
+@group(0) @binding(4) var point_shadow_textures: texture_depth_cube;
+@else
+@group(0) @binding(4) var point_shadow_textures: texture_depth_cube_array;
+@group(0) @binding(5) var shadow_textures_comparison_sampler: sampler_comparison;
+@group(0) @binding(6) var linear_sampler: sampler;
+"#,
+        );
+        insert_wesl(
+            &mut cache,
+            6,
+            "embedded://bevy_pbr/render/shadow_sampling.wesl",
+            include_str!("shadow_sampling.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            7,
+            "embedded://bevy_pbr/render/shadows.wesl",
+            include_str!("shadows.wesl"),
+        );
+        let root_id = insert_wesl(
+            &mut cache,
+            8,
+            "embedded://bevy_pbr/render/test_shadows_entry.wesl",
+            r#"
+import package::render::shadows::fetch_directional_shadow;
+@fragment
+fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = fetch_directional_shadow(0u, vec4(0.0, 0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), -10.0, pos.xy);
+    return vec4(s);
+}
+"#,
+        );
+
+        let permutations: &[&[ShaderDefVal]] = &[
+            &[
+                ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+                ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+                ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 8),
+                ShaderDefVal::Bool("SHADOW_FILTER_METHOD_GAUSSIAN".into(), true),
+            ],
+            &[
+                ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 1),
+                ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 1),
+                ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 8),
+                ShaderDefVal::Bool("SHADOW_FILTER_METHOD_GAUSSIAN".into(), true),
+                ShaderDefVal::Bool("NO_ARRAY_TEXTURES_SUPPORT".into(), true),
+                ShaderDefVal::Bool("NO_CUBE_ARRAY_TEXTURES_SUPPORT".into(), true),
+            ],
+            &[
+                ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+                ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+                ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 8),
+                ShaderDefVal::Bool("SHADOW_FILTER_METHOD_TEMPORAL".into(), true),
+            ],
+            &[
+                ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+                ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+                ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 8),
+                ShaderDefVal::Bool("SHADOW_FILTER_METHOD_HARDWARE_2X2".into(), true),
+            ],
+            &[
+                ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+                ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+                ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 8),
+            ],
+        ];
+
+        for (i, defs) in permutations.iter().enumerate() {
+            let compiled = cache
+                .get(i, root_id, defs)
+                .unwrap_or_else(|e| panic!("shadow WESL permutation #{i} failed: {e:?}"));
+            assert!(compiled.contains("fn main"));
+            if defs.contains(&ShaderDefVal::Bool(
+                "SHADOW_FILTER_METHOD_GAUSSIAN".into(),
+                true,
+            )) && !defs.contains(&ShaderDefVal::Bool(
+                "NO_ARRAY_TEXTURES_SUPPORT".into(),
+                true,
+            )) {
+                assert!(
+                    compiled.contains("sample_shadow_map_tent_four"),
+                    "Gaussian desktop permutation must include 4-fetch tent filter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_preprocess_wesl_compiles_with_shadow_small_caster_culling() {
+        let mut cache = test_shader_cache();
+
+        insert_wesl(
+            &mut cache,
+            10,
+            "embedded://bevy_render/maths.wesl",
+            include_str!("../../../bevy_render/src/maths.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            11,
+            "embedded://bevy_render/view.wesl",
+            include_str!("../../../bevy_render/src/view.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            12,
+            "embedded://bevy_render/occlusion_culling/mesh_preprocess_types.wesl",
+            include_str!("../../../bevy_render/src/occlusion_culling/mesh_preprocess_types.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            13,
+            "embedded://bevy_pbr/render/mesh_types.wesl",
+            include_str!("mesh_types.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            14,
+            "embedded://bevy_pbr/render/mesh_view_bindings.wesl",
+            r#"
+import bevy_render::view::View;
+@group(0) @binding(0) var<uniform> view: View;
+"#,
+        );
+        insert_wesl(
+            &mut cache,
+            15,
+            "embedded://bevy_pbr/prepass/bindings.wesl",
+            r#"
+struct PreviousViewData {
+    view_from_world: mat4x4<f32>,
+    clip_from_world: mat4x4<f32>,
+    clip_from_view: mat4x4<f32>,
+    world_from_clip: mat4x4<f32>,
+    view_from_clip: mat4x4<f32>,
+};
+@group(0) @binding(1) var<uniform> previous_view_uniforms: PreviousViewData;
+"#,
+        );
+        insert_wesl(
+            &mut cache,
+            16,
+            "embedded://bevy_pbr/render/view_transformations.wesl",
+            include_str!("view_transformations.wesl"),
+        );
+        insert_wesl(
+            &mut cache,
+            17,
+            "embedded://bevy_pbr/render/occlusion_culling.wesl",
+            include_str!("occlusion_culling.wesl"),
+        );
+        let root_id = insert_wesl(
+            &mut cache,
+            18,
+            "embedded://bevy_pbr/render/mesh_preprocess.wesl",
+            include_str!("mesh_preprocess.wesl"),
+        );
+
+        let compiled = cache
+            .get(
+                0,
+                root_id,
+                &[
+                    ShaderDefVal::Bool("FRUSTUM_CULLING".into(), true),
+                    ShaderDefVal::Bool("INDIRECT".into(), true),
+                    ShaderDefVal::Bool("WRITE_INDIRECT_PARAMETERS_METADATA".into(), true),
+                ],
+            )
+            .expect("mesh_preprocess.wesl with FRUSTUM_CULLING + INDIRECT should compile");
+        assert!(compiled.contains("is_subtexel_shadow_caster"));
+        assert!(compiled.contains("0x7f800000u") || compiled.contains("2139095040u"));
     }
 }

@@ -4,7 +4,9 @@ mod texture;
 
 use bevy_app::{App, Plugin};
 use bevy_core_pipeline::{
-    core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
+    core_3d::{
+        main_opaque_pass_3d, main_transparent_pass_3d, Core3dMsaaColorUsage, Core3dMsaaPlanSystems,
+    },
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{prelude::*, schedule::IntoScheduleConfigs};
@@ -12,6 +14,7 @@ use bevy_reflect::prelude::*;
 use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_phase::{sort_phase_system, AddRenderCommand, DrawFunctions, ViewSortedRenderPhases},
+    view::ExtractedView,
     ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 pub use node::main_transmissive_pass_3d;
@@ -39,7 +42,10 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
             .add_render_command::<Transmissive3d, DrawMaterial>()
             .add_systems(
                 Render,
-                sort_phase_system::<Transmissive3d>.in_set(RenderSystems::PhaseSort),
+                (
+                    sort_phase_system::<Transmissive3d>.in_set(RenderSystems::PhaseSort),
+                    mark_transmissive_msaa_color_usage.in_set(Core3dMsaaPlanSystems),
+                ),
             )
             .add_systems(ExtractSchedule, phase::extract_transmissive_camera_phases)
             .add_systems(
@@ -53,6 +59,28 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
                     .before(main_transparent_pass_3d)
                     .in_set(Core3dSystems::MainPass),
             );
+    }
+}
+
+fn mark_transmissive_msaa_color_usage(
+    msaa_usage: Option<ResMut<Core3dMsaaColorUsage>>,
+    transmissive_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
+    views: Query<(&ExtractedView, &ScreenSpaceTransmission)>,
+) {
+    let Some(mut msaa_usage) = msaa_usage else {
+        return;
+    };
+    for (view, transmission) in &views {
+        let key = view.retained_view_entity;
+        if transmissive_phases
+            .get(&key)
+            .is_some_and(|phase| !phase.items.is_empty())
+        {
+            msaa_usage.msaa_pass_after_opaque.insert(key);
+            if transmission.steps > 0 {
+                msaa_usage.needs_opaque_resolve.insert(key);
+            }
+        }
     }
 }
 

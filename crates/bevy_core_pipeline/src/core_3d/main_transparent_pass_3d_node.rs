@@ -1,5 +1,5 @@
 use crate::{
-    core_3d::Transparent3d,
+    core_3d::{Core3dMsaaColorUsage, Transparent3d},
     oit::{resolve::OitResolvePipelineId, OrderIndependentTransparencySettings},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -13,8 +13,25 @@ use bevy_render::{
     render_phase::ViewSortedRenderPhases,
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
-    view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
+    view::{ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget},
 };
+
+/// Computes `(resolve, store)` for [`main_transparent_pass_3d`]'s MSAA color attachment.
+#[inline]
+pub(crate) fn main_transparent_msaa_color_ops(
+    view_key: RetainedViewEntity,
+    has_oit: bool,
+    msaa_usage: Option<&Core3dMsaaColorUsage>,
+) -> (bool, StoreOp) {
+    let has_post_transparent_msaa = has_oit
+        || msaa_usage.is_none_or(|usage| usage.msaa_pass_after_transparent.contains(&view_key));
+    let store = if has_post_transparent_msaa {
+        StoreOp::Store
+    } else {
+        StoreOp::Discard
+    };
+    (true, store)
+}
 
 pub fn main_transparent_pass_3d(
     world: &World,
@@ -28,6 +45,7 @@ pub fn main_transparent_pass_3d(
         Option<&OitResolvePipelineId>,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    msaa_usage: Option<Res<Core3dMsaaColorUsage>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -70,9 +88,15 @@ pub fn main_transparent_pass_3d(
             }
         }
 
+        let (resolve, store) = main_transparent_msaa_color_ops(
+            extracted_view.retained_view_entity,
+            has_oit,
+            msaa_usage.as_deref(),
+        );
+
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("main_transparent_pass_3d"),
-            color_attachments: &[Some(target.get_color_attachment())],
+            color_attachments: &[Some(target.get_color_attachment_with_ops(resolve, store))],
             // NOTE: For the transparent pass we load the depth buffer. There should be no
             // need to write to it, but store is set to `true` as a workaround for issue #3776,
             // https://github.com/bevyengine/bevy/issues/3776

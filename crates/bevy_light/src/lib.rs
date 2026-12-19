@@ -7,7 +7,7 @@ extern crate alloc;
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_camera::{
-    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
+    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, SimdFrustum, Sphere},
     visibility::{
         CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
         NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
@@ -415,10 +415,14 @@ pub fn check_dir_light_mesh_visibility(
                 thread_queue.resize(view_frusta.len(), Vec::default());
             }
 
+            // Pre-transpose all cascade frusta into 4-wide SOA SIMD registers once per view.
+            let simd_frusta: SmallVec<[SimdFrustum; 4]> =
+                view_frusta.iter().map(SimdFrustum::from_frustum).collect();
+
             visible_entity_query.par_iter().for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
+                    entities.resize(simd_frusta.len(), Vec::default());
                     (defer_visible_entities_queue.borrow_local_mut(), entities)
                 },
                 |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
@@ -449,16 +453,25 @@ pub fn check_dir_light_mesh_visibility(
                         return;
                     }
 
-                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                    if !has_no_frustum_culling
+                        && let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform)
+                    {
+                        // Compute world transform and world-space AABB center once across all cascades.
+                        let world_from_local = transform.affine();
+                        let aabb_center_world = world_from_local.transform_point3a(aabb.center);
                         let mut visible = false;
-                        for (frustum, frustum_visible_entities) in view_frusta
+                        for (frustum, frustum_visible_entities) in simd_frusta
                             .iter()
                             .zip(view_visible_entities_local_queue.iter_mut())
                         {
                             // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
-                                && !frustum.intersects_obb(aabb, &transform.affine(), false, true)
-                            {
+                            if !frustum.intersects_obb_with_world_center(
+                                aabb,
+                                &world_from_local.matrix3,
+                                aabb_center_world,
+                                false,
+                                true,
+                            ) {
                                 continue;
                             }
                             visible = true;
@@ -592,6 +605,8 @@ pub fn check_point_light_mesh_visibility(
                     center: Vec3A::from(transform.translation()),
                     radius: point_light.range,
                 };
+                let simd_cubemap_frusta: [SimdFrustum; 6] =
+                    core::array::from_fn(|i| SimdFrustum::from_frustum(&cubemap_frusta.frusta[i]));
 
                 visible_entity_query.par_iter_mut().for_each_init(
                     || cubemap_visible_entities_queue.borrow_local_mut(),
@@ -634,12 +649,19 @@ pub fn check_point_light_mesh_visibility(
                                 return;
                             }
 
-                            for (frustum, visible_entities) in cubemap_frusta
+                            let aabb_center_world = model_to_world.transform_point3a(aabb.center);
+                            for (frustum, visible_entities) in simd_cubemap_frusta
                                 .iter()
                                 .zip(cubemap_visible_entities_local_queue.iter_mut())
                             {
                                 if has_no_frustum_culling
-                                    || frustum.intersects_obb(aabb, &model_to_world, true, true)
+                                    || frustum.intersects_obb_with_world_center(
+                                        aabb,
+                                        &model_to_world.matrix3,
+                                        aabb_center_world,
+                                        true,
+                                        true,
+                                    )
                                 {
                                     view_visibility.set_visible();
                                     visible_entities.push(entity);
@@ -683,6 +705,7 @@ pub fn check_point_light_mesh_visibility(
                     center: Vec3A::from(transform.translation()),
                     radius: point_light.range,
                 };
+                let simd_frustum = SimdFrustum::from_frustum(frustum);
 
                 visible_entity_query.par_iter_mut().for_each_init(
                     || spot_visible_entities_queue.borrow_local_mut(),
@@ -727,7 +750,7 @@ pub fn check_point_light_mesh_visibility(
                             }
 
                             if has_no_frustum_culling
-                                || frustum.intersects_obb(aabb, &model_to_world, true, true)
+                                || simd_frustum.intersects_obb(aabb, &model_to_world, true, true)
                             {
                                 view_visibility.set_visible();
                                 spot_visible_entities_local_queue.push(entity);

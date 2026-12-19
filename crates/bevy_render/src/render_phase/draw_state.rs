@@ -758,8 +758,11 @@ impl<'a> TrackedRenderPass<'a> {
 }
 
 impl WriteTimestamp for TrackedRenderPass<'_> {
-    fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
+    const IS_INSIDE_PASS: bool = true;
+
+    fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) -> bool {
         self.pass.write_timestamp(query_set, index);
+        true
     }
 }
 
