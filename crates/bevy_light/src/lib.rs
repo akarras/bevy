@@ -15,7 +15,9 @@ use bevy_camera::{
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
+use bevy_ecs::{
+    batching::BatchingStrategy, entity::EntityHashSet, prelude::*, system::QueryLens,
+};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
@@ -419,7 +421,10 @@ pub fn check_dir_light_mesh_visibility(
             let simd_frusta: SmallVec<[SimdFrustum; 4]> =
                 view_frusta.iter().map(SimdFrustum::from_frustum).collect();
 
-            visible_entity_query.par_iter().for_each_init(
+            visible_entity_query
+                .par_iter()
+                .batching_strategy(BatchingStrategy::new().min_batch_size(128))
+                .for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
                     entities.resize(simd_frusta.len(), Vec::default());
@@ -608,8 +613,11 @@ pub fn check_point_light_mesh_visibility(
                 let simd_cubemap_frusta: [SimdFrustum; 6] =
                     core::array::from_fn(|i| SimdFrustum::from_frustum(&cubemap_frusta.frusta[i]));
 
-                visible_entity_query.par_iter_mut().for_each_init(
-                    || cubemap_visible_entities_queue.borrow_local_mut(),
+                visible_entity_query
+                    .par_iter_mut()
+                    .batching_strategy(BatchingStrategy::new().min_batch_size(128))
+                    .for_each_init(
+                        || cubemap_visible_entities_queue.borrow_local_mut(),
                     |cubemap_visible_entities_local_queue,
                      (
                         entity,
@@ -707,8 +715,11 @@ pub fn check_point_light_mesh_visibility(
                 };
                 let simd_frustum = SimdFrustum::from_frustum(frustum);
 
-                visible_entity_query.par_iter_mut().for_each_init(
-                    || spot_visible_entities_queue.borrow_local_mut(),
+                visible_entity_query
+                    .par_iter_mut()
+                    .batching_strategy(BatchingStrategy::new().min_batch_size(128))
+                    .for_each_init(
+                        || spot_visible_entities_queue.borrow_local_mut(),
                     |spot_visible_entities_local_queue,
                      (
                         entity,

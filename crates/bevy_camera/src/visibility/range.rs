@@ -262,7 +262,10 @@ pub fn check_visibility_ranges(
 
     // Check each entity/view pair. Only consider entities with
     // [`VisibilityRange`] components.
-    entity_query.par_iter().for_each(
+    entity_query
+        .par_iter()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(256))
+        .for_each(
         |(entity, entity_transform, maybe_model_aabb, visibility_range)| {
             let mut visibility = 0;
             for (view_index, &(_, view_position)) in views.iter().enumerate() {

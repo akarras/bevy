@@ -1887,7 +1887,10 @@ pub fn extract_meshes_for_cpu_building(
         )>,
     >,
 ) {
-    meshes_query.par_iter().for_each_init(
+    meshes_query
+        .par_iter()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(128))
+        .for_each_init(
         || render_mesh_instance_queues.borrow_local_mut(),
         |queue,
          (
@@ -2171,7 +2174,10 @@ pub fn extract_meshes_for_gpu_building(
     }
 
     if needs_parallel {
-        changed_meshes_query.par_iter().for_each_init(
+        changed_meshes_query
+            .par_iter()
+            .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(128))
+            .for_each_init(
             || render_mesh_instance_queues.borrow_local_mut(),
             |queue, query_row| {
                 let entity = query_row.0;

@@ -32,6 +32,7 @@ mod render_layers;
 
 use core::any::TypeId;
 
+use bevy_ecs::batching::BatchingStrategy;
 use bevy_ecs::entity::EntityHashMap;
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::world::DeferredWorld;
@@ -589,6 +590,7 @@ pub fn calculate_bounds(
 
     update_aabb
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(64))
         .for_each(|(mesh_handle, mut old_aabb)| {
             if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
                 *old_aabb = aabb;
@@ -609,6 +611,7 @@ fn update_skinned_mesh_bounds(
 ) {
     mesh_entities
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(32))
         .for_each(|(mut aabb, mesh, skinned_mesh, world_from_entity)| {
             if let Some(inverse_bindposes_asset) =
                 inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
@@ -736,9 +739,12 @@ fn propagate_recursive(
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
 fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
-        view_visibility.bypass_change_detection().update();
-    });
+    reset_query
+        .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(512))
+        .for_each(|mut view_visibility| {
+            view_visibility.bypass_change_detection().update();
+        });
 }
 
 /// System updating the visibility of entities, other than those that have opted
@@ -801,7 +807,10 @@ pub fn check_visibility_cpu_culling(
         // Pre-transpose the view frustum once per view into 4-wide SOA SIMD registers.
         let simd_frustum = SimdFrustum::from_frustum(frustum);
 
-        visible_aabb_query.par_iter_mut().for_each_init(
+        visible_aabb_query
+            .par_iter_mut()
+            .batching_strategy(BatchingStrategy::new().min_batch_size(128))
+            .for_each_init(
             || thread_queues.borrow_local_mut(),
             |queue, query_item| {
                 let (
@@ -915,6 +924,7 @@ pub fn check_visibility_gpu_culling(
 ) {
     query
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(256))
         .for_each(|(mut view_visibility, inherited_visibility)| {
             let new_view_visibility = if inherited_visibility.0 {
                 ViewVisibility::VISIBLE
@@ -933,6 +943,7 @@ fn mark_newly_hidden_entities_invisible(
 ) {
     view_visibilities
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(512))
         .for_each(|mut view_visibility| {
             if view_visibility.as_ref().was_visible_now_hidden() {
                 *view_visibility = ViewVisibility::HIDDEN;

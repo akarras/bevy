@@ -119,9 +119,35 @@ fn finish_sequential(
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
-    let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
+    let pending: Vec<PendingCommandBuffer> = commands.collect();
+    let encoder_count = pending
+        .iter()
+        .filter(|command| matches!(command, PendingCommandBuffer::Encoder { .. }))
+        .count();
+
+    if encoder_count <= 1 {
+        let command_buffers: Vec<CommandBuffer> = pending
+            .into_iter()
+            .map(|command| match command {
+                PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
+                PendingCommandBuffer::Encoder {
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                } => {
+                    #[cfg(feature = "trace")]
+                    let _span =
+                        info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                    encoder.finish()
+                }
+            })
+            .collect();
+        return command_buffers.into_iter();
+    }
+
+    let mut command_buffers = Vec::with_capacity(pending.len());
     let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
-        for (index, command) in commands.into_iter().enumerate() {
+        for (index, command) in pending.into_iter().enumerate() {
             match command {
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
@@ -147,6 +173,8 @@ fn finish_parallel(
     command_buffers
         .into_iter()
         .map(|(_, command_buffer)| command_buffer)
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 #[derive(Default)]
